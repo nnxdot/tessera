@@ -59,7 +59,7 @@ tools/devbatch2.c              batch runner that reports JS exceptions
 tools/hidswipe.c               HID event injector (lock-screen experiments)
 tools/dsc.py                   iOS 10 armv7s dyld shared cache reader
 v0rtex/v0_entry.m              dylib entry: callback + kernel read/write proof
-v0rtex/patches/                v0rtex changes for WebContent (8 MB, GC non-fatal)
+v0rtex/patches/                v0rtex changes for WebContent (GC non-fatal)
 v0rtex/LICENSE                 v0rtex is MIT (Siguza)
 artifacts/v0rtex.dylib         built armv7 iOS 10.3.3 dylib (this device)
 ```
