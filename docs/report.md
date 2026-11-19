@@ -5592,9 +5592,10 @@ Delivery path (all device-verified):
    - `mach_zone_force_gc` (host msg id 221) is denied by the WebContent
      sandbox with `(ipc/send) invalid msg-type`; the call was patched to be
      non-fatal.
-   - The 64 MB FILL_MEMSIZE exceeded the WebContent message/memory budget and
-     failed at setValue(big); reducing FILL_MEMSIZE to 0x800000 (8 MB) made
-     the exploit complete.
+   - The 64 MB FILL_MEMSIZE is unchanged and works in WebContent. An earlier
+     attempt to reduce it to 8 MB did not apply (whitespace mismatch in the
+     sed); the one failed run before the success was the original v0rtex's
+     normal nondeterminism, not a size limit.
 
 Result (device syslog, WebContent PID 2594):
 

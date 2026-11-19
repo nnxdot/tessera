@@ -78,9 +78,9 @@ artifacts/v0rtex.dylib         built armv7 iOS 10.3.3 dylib (this device)
    larger payloads need the alias write + `sys_cache_control(2, code, size)`.
 3. **Sandbox escape.** The WebContent sandbox permits `IOSurfaceRoot` and
    `dlopen` of an unsigned dylib in Safari's container `tmp/`. A patched
-   v0rtex (MIT) runs in-process, tolerates the sandbox's denial of
-   `mach_zone_force_gc`, and uses an 8 MB fill (64 MB exceeds the WebContent
-   budget).
+   v0rtex (MIT) runs in-process and tolerates the sandbox's denial of
+   `mach_zone_force_gc`. The original 64 MB `FILL_MEMSIZE` works in WebContent;
+   the successful runs used it unchanged.
 4. **Kernel R/W.** The v0rtex callback receives `tfp0` and `kbase`; the dylib
    proves a read (`MH_MAGIC`) and a write/read round-trip via `mach_vm_*`.
 
