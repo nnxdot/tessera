@@ -1,0 +1,24 @@
+diff --git a/src/v0rtex.m b/src/v0rtex.m
+index 70416ae..bd86d40 100644
+--- a/src/v0rtex.m
++++ b/src/v0rtex.m
+@@ -826,8 +826,7 @@ kern_return_t v0rtex(offsets_t *off, v0rtex_cb_t callback, void *cb_data)
+     ret = my_mach_zone_force_gc(host);
+     if(ret != KERN_SUCCESS)
+     {
+-        LOG("mach_zone_force_gc: %s", mach_error_string(ret));
+-        goto out;
++        LOG("mach_zone_force_gc (ignored): %s", mach_error_string(ret));
+     }
+ 
+     for(size_t i = 0; i < NUM_BEFORE; ++i)
+@@ -995,8 +994,7 @@ kern_return_t v0rtex(offsets_t *off, v0rtex_cb_t callback, void *cb_data)
+     ret = my_mach_zone_force_gc(host);
+     if(ret != KERN_SUCCESS)
+     {
+-        LOG("mach_zone_force_gc: %s", mach_error_string(ret));
+-        goto out;
++        LOG("mach_zone_force_gc (ignored): %s", mach_error_string(ret));
+     }
+ 
+ #if 0
