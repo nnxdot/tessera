@@ -14,6 +14,7 @@
 #import "offsets.h"
 
 extern char **environ;
+extern kptr_t g_v0_self_proc;
 extern int extract_tgz(const char *archive, const char *dst);
 extern kern_return_t mach_vm_read_overwrite(vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t, mach_vm_size_t*);
 extern kern_return_t mach_vm_write(vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
@@ -127,6 +128,42 @@ static int kwrite16(task_t tfp0, kptr_t kbase, uint32_t pa, uint16_t v)
 { return kwrite_buf(tfp0, kbase, pa, &v, 2); }
 static int kwrite32(task_t tfp0, kptr_t kbase, uint32_t pa, uint32_t v)
 { return kwrite_buf(tfp0, kbase, pa, &v, 4); }
+
+/* Runtime kernel VA (already slid) read/write, for data (writable) pages. */
+static int kvread32(task_t tfp0, kptr_t va, uint32_t *out)
+{
+    mach_vm_size_t got = 0;
+    kern_return_t kr = mach_vm_read_overwrite(tfp0, (mach_vm_address_t)va, 4,
+                                              (mach_vm_address_t)out, &got);
+    return (kr == KERN_SUCCESS && got == 4) ? 0 : -1;
+}
+static int kvwrite32(task_t tfp0, kptr_t va, uint32_t v)
+{
+    kern_return_t kr = mach_vm_write(tfp0, (mach_vm_address_t)va, (vm_offset_t)&v, 4);
+    return kr == KERN_SUCCESS ? 0 : -1;
+}
+
+/* Root mount via our own proc: open("/") -> filedesc -> vnode -> v_mount.
+   Offsets from procyon's table for this kernel.  v_mount is vnode+0x84 and
+   mnt_flag is mount+0x38 (matches the mount(2) check). */
+static kptr_t root_mount_addr(task_t tfp0)
+{
+    if (!g_v0_self_proc) return 0;
+    chdir("/");
+    int fd = open("/", O_RDONLY);
+    if (fd < 0) return 0;
+    uint32_t p_fd = 0, ofiles = 0, fproc = 0, fglob = 0, vnode = 0, vmount = 0;
+    int ok = kvread32(tfp0, g_v0_self_proc + 0x9c, &p_fd) == 0 && p_fd &&
+             kvread32(tfp0, p_fd + 0x0, &ofiles) == 0 && ofiles &&
+             kvread32(tfp0, ofiles + (uint32_t)fd * 4, &fproc) == 0 && fproc &&
+             kvread32(tfp0, fproc + 0x8, &fglob) == 0 && fglob &&
+             kvread32(tfp0, fglob + 0x28, &vnode) == 0 && vnode &&
+             kvread32(tfp0, vnode + 0x84, &vmount) == 0 && vmount;
+    close(fd);
+    return ok ? (kptr_t)vmount : 0;
+}
+
+#define MNT_ROOTFS_FLAG 0x4000u
 
 
 
@@ -248,9 +285,28 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
     snprintf(dir, sizeof dir, "%stessera", tmp);
     mkdir(dir, 0755);
 
-    patch_mount(tfp0, kbase);
-    apply_amfi_patches(tfp0, kbase);
+    /* Stage 1 never writes kernel text.  On stock the mount bypass the
+       untether's text patch performs is the same branch as "MNT_ROOTFS
+       clear", which is ordinary writable data.  AMFI is left stock here;
+       procyon patches it at the next boot. */
+    uint32_t enf = 0;
+    int stock = (kread32(tfp0, kbase, P_PROC_ENFORCE, &enf) == 0 && enf != 0);
+    NSLog(@"TESSERA-AMFI stock=%d proc_enforce=0x%x (deferred)", stock, (unsigned)enf);
+
+    kptr_t rootmnt = root_mount_addr(tfp0);
+    uint32_t mflags = 0;
+    int have = (rootmnt && kvread32(tfp0, rootmnt + 0x38, &mflags) == 0);
+    if (have && (mflags & MNT_ROOTFS_FLAG))
+        NSLog(@"TESSERA-MOUNTFLAGS clear w=%d", kvwrite32(tfp0, rootmnt + 0x38,
+              mflags & ~MNT_ROOTFS_FLAG));
     int rw = remount_rootfs_rw();
+    if (have) {
+        uint32_t now = mflags;
+        kvread32(tfp0, rootmnt + 0x38, &now);
+        kvwrite32(tfp0, rootmnt + 0x38, now | MNT_ROOTFS_FLAG);
+    }
+    NSLog(@"TESSERA-MOUNTFLAGS mnt=0x%x before=0x%08x have=%d", (unsigned)rootmnt,
+          (unsigned)mflags, have);
     NSLog(@"TESSERA-ROOTFS rw=%d dpkg=%d procyon=%d", rw,
           access("/usr/bin/dpkg", X_OK), access("/var/root/procyon/stage3.bin", F_OK));
 
@@ -315,6 +371,16 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
         NSLog(@"TESSERA-STAGE0 extract rc=%d dpkg=%d", er, access("/usr/bin/dpkg", X_OK));
     } else {
         NSLog(@"TESSERA-STAGE0 skipped (dpkg=%d)", access("/usr/bin/dpkg", X_OK));
+    }
+
+    if (stock) {
+        /* AMFI is still enforced: exec'ing dpkg would be denied.  Stage 1
+           only needs the untether on disk; procyon patches AMFI at boot. */
+        if (access("/var/root/procyon/stage3.bin", F_OK) == 0)
+            NSLog(@"TESSERA-STAGE1-REBOOT untether staged (stock AMFI); reboot, then run again");
+        else
+            NSLog(@"TESSERA-STAGE1-FAIL untether missing");
+        return KERN_SUCCESS;
     }
 
     if (access("/usr/bin/dpkg", X_OK) != 0) {

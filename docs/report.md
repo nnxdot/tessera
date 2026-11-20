@@ -6136,3 +6136,83 @@ not the mapper.
   RWX)` + byte write before taking the stock path; if that panics, stage 1
   needs procyon's physical-map write instead.
 - Then the stock restore and the two real page loads, with the user present.
+
+## 118. Stock stage 1 without a kernel-text write
+
+### 118.1 Stock `/` really is read-only
+
+The device's own `/private/etc/fstab` settles it:
+
+    /dev/disk0s1s1 / hfs ro 0 1
+    /dev/disk0s1s2 /private/var hfs rw,nosuid,nodev 0 2
+
+so on a stock boot the remount needs the `mount_patch` branch.  That site is
+a byte in `__TEXT`:
+
+- `mach_vm_write` to it panics (117.4);
+- `mach_vm_protect` fails both as a normal and as a `set_maximum` request
+  (`p1=-1 p2=-1 p3=-1`, measured);
+- `mach_vm_remap` of the text page kills WebContent (logged `TESSERA-REMAP
+  pre`, then the process is gone).
+
+### 118.2 The check is a data flag
+
+The kernel is Thumb-2.  Disassembling around `0x801030e2`:
+
+    801030cc  ldrb.w r0, [r1, #0x2c]     ; vnode->v_flag
+    801030d0  tst.w  r0, #1              ; VROOT
+    801030d4  beq    0x80103166
+    801030d6  ldr.w  r0, [r1, #0x84]     ; vnode->v_mount
+    801030da  ldrb.w r0, [r0, #0x39]     ; mnt_flag byte 1
+    801030de  tst.w  r0, #0x40           ; MNT_ROOTFS (0x4000)
+    801030e2  beq    0x80103166          ; <-- mount_patch: 0xd040 -> 0xe040
+    801030e4  ...                        ; EPERM path
+
+Stock rootfs has `MNT_ROOTFS`, so it falls through to EPERM; the patch
+forces the branch.  Clearing `MNT_ROOTFS` in the root mount therefore
+produces the *identical* control flow (`0x80103166` does no further ROOTFS
+check).  That field is ordinary writable `__DATA`.
+
+Verified on the device (`tessera_rotest`, `V0MAP.rotest`):
+
+    TESSERA-ROTEST mnt=0xc6f48970 selfproc=0xc933c570 read=0 flags=0x0480d008
+    TESSERA-ROTEST clear w=0 read=0 flags=0x04809008
+    TESSERA-ROTEST restore w=0 read=0 flags=0x0480d008
+
+The root mount is found from our own process: `g_v0_self_proc` (new
+`v0rtex` export) -> `p_fd` (0x9c) -> `fd_ofiles` (0x0) -> `fileproc` ->
+`f_fglob` (0x8) -> `fg_data` (0x28) vnode -> `v_mount` (0x84).  The
+`proc`/`file_*` offsets are procyon's table for this exact kernel.
+
+### 118.3 Production stage 1
+
+`v0_payload.m` no longer calls `patch_mount` or `apply_amfi_patches`.  It:
+
+1. reads `proc_enforce` to classify the boot (stock vs already patched);
+2. clears `MNT_ROOTFS`, calls `mount("hfs", "/", MNT_UPDATE, &dev)`, then
+   restores only the `MNT_ROOTFS` bit (preserving whatever `MNT_RDONLY`
+   state the update left);
+3. extracts `__procyon.tar` and `__stage0.tar`, writes the debs;
+4. on stock, stops with `TESSERA-STAGE1-REBOOT` — AMFI is still enforced, so
+   `dpkg` must wait for procyon's boot patches.
+
+Local end-to-end run with the production build (already-patched lab boot, so
+it also exercises signing/exec):
+
+    TESSERA-CB tfp0=0x304007 kbase=0x85c01000 kr=0 magic=0xfeedface uid=0 euid=0 payload=20031699
+    TESSERA-AMFI stock=0 proc_enforce=0x0 (deferred)
+    TESSERA-MOUNTFLAGS clear w=0
+    TESSERA-MOUNTFLAGS mnt=0xc6f48970 before=0x0480d008 have=1
+    TESSERA-ROOTFS rw=0 dpkg=0 procyon=0
+    TESSERA-PAYLOAD write 20031699 r=0
+    ... debs r=0 ...
+    TESSERA-DPKG attempt 1 status=0
+    TESSERA-DONE dpkg=0 apt=0 breakfast=0
+    V0RTEX-DONE kr=0
+
+### 118.4 Remaining risk
+
+The flag trick is proven equivalent *at the checked branch* and the write is
+proven; whether stock `hfs_mount_update` then succeeds can only be tested on
+a real stock boot.  If it does not, the fallbacks are procyon's physical-map
+write or a `pmap_protect` KCALL from inside `v0rtex`, both much larger.
