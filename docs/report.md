@@ -6743,3 +6743,24 @@ printed `dyl=` value before trusting a failed attempt.
 
 With that fixed the page consistently reaches `START`/`GW` again; the remaining
 probabilistic step is the CVE-2017-7117 groom, as in §129.5/§130.
+
+## 133. Measured behaviour with a matched build
+
+With `v0map.js` and the dylib from the same build (padded image 0x24000), one
+load reached:
+
+    A1 ok try=1 ok=1        <- UAF groom landed on the first attempt
+    A2 hdr / A1b ok / ADDRS / A3 / RELOC / A4 / POOL / CHAIN / SCW / HOT / BUILT
+    -> EXC_BAD_ACCESS (SIGSEGV) KERN_INVALID_ADDRESS 0x0c in JavaScriptCore
+
+i.e. the exploit works end to end up to `fn(p,true)`, and the fake-object call
+itself is what dies (a null read at 0x0c inside JSC).  Other loads still lose
+the groom and the WebContent process dies earlier; the landing rate is a coin
+flip per load, not a fixed failure.
+
+Consequence for the product: the install logic is finished, but this specific
+call primitive (fake JSFunction + JIT blob) is not stable enough for a one-tap
+installer.  Route A (§131: write the blob into an uncalled function's JIT code
+and call it normally, no fake object) exists for exactly this crash and has not
+yet had a landing to prove it.  If its landing rate is also poor, the right move
+is a more reliable first primitive, not more retries.
