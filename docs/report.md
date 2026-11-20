@@ -5948,3 +5948,55 @@ second page load (stage 2) finishes stage0/apt/Breakfast if stage 1 could not.
 - `mprotect(PROT_EXEC)` on stock relies on WebContent's `dynamic-codesigning`
   entitlement, the same path JSC uses for its JIT pool; to be confirmed on the
   first stock run.
+
+## 116. Mapper debugging: a fatal logging bug, and the stack lead
+
+Two findings from the last device session.
+
+### 116.1 `vsnprintf` in the payload killed every run
+
+File logging (`tlog`) used `vsnprintf`. A probe entry proved the process dies
+exactly at that call: `P1/P2/P3` print, then nothing, every run, including the
+build that was uploaded to KV. That is why v0rtex never got past
+`V0RTEX-START` and why no log file was ever created. `tlog` is gone; the
+payload logs with `NSLog` only.
+
+After the fix the probe runs through entry, formatting, file I/O, the fake
+stack and the host-port calls:
+
+    P1 P2 off=80001000 P3 ver=Darwin ... P4 P5
+    P6 host=b03 P7 hp r=0 ps=1000 P7b self=103
+
+### 116.2 v0rtex dies in its prologue
+
+Calling `v0rtex()` directly from that working probe still dies before its
+first internal statement, so it is not the caller, the entry offset, the
+segment protections, `mach_task_self`, `mach_host_self` or `host_page_size`.
+
+The loader emits one `T<image> <mprotect_rc>` line but **not** the second
+`T<image> <stack>` line, which is only printed when the stack `mmap` succeeds
+and the `sp` switch happens. Without the switch the entry runs on the 4 KB
+pivot stack; `v0rtex`'s prologue is `sub sp,#3008; sub sp,#49152` (~52 KB), so
+it faults on the first store — matching "dies before its first log, no crash
+report, terminated".
+
+Also seen around the failures: `WebCore: Memory pressure relief ... res =
+5070848/4747264`, i.e. ~5 MB free. The device had accumulated many Safari
+tabs/WebContent processes from repeated `uiopen` calls; `BrowserState.db` was
+deleted to clear them.
+
+### Next
+
+Make the stack required and robust in `loader.S`:
+
+1. try `0x100000`, then `0x40000`, then `0x10000`;
+2. log the stack `mmap` result (including the failure path) instead of
+   silently continuing;
+3. fall back to `malloc(0x20000)` if all `mmap` sizes fail.
+
+Then a single clean page load should let v0rtex run; the verify entry already
+logs `CHK mount/proc/cslv/amfi*` readbacks, which validate the
+physical→virtual patch conversion, and the mount patch + remount are wired.
+
+KV still serves the broken (`tlog`) dylib: re-upload after the payload is
+final.

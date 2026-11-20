@@ -129,28 +129,6 @@ static int kwrite32(task_t tfp0, kptr_t kbase, uint32_t pa, uint32_t v)
 { return kwrite_buf(tfp0, kbase, pa, &v, 4); }
 
 
-static void tlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void tlog(const char *fmt, ...)
-{
-    char buf[512];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if (n > (int)sizeof buf - 1) n = (int)sizeof buf - 1;
-    tlog("%s", buf);
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp) tmp = "/tmp/";
-    char path[600];
-    snprintf(path, sizeof path, "%stessera-run.log", tmp);
-    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
-    if (fd >= 0) {
-        (void)!write(fd, buf, (size_t)n);
-        (void)!write(fd, "\n", 1);
-        close(fd);
-    }
-}
 
 static void patch_mount(task_t tfp0, kptr_t kbase)
 {
@@ -158,7 +136,7 @@ static void patch_mount(task_t tfp0, kptr_t kbase)
     kread32(tfp0, kbase, P_MOUNT_PATCH, &before);
     int r = kwrite8(tfp0, kbase, P_MOUNT_PATCH + 1, 0xe0);
     kread32(tfp0, kbase, P_MOUNT_PATCH, &after);
-    tlog("TESSERA-MOUNTPATCH w=%d before=0x%08x after=0x%08x", r, (unsigned)before, (unsigned)after);
+    NSLog(@"TESSERA-MOUNTPATCH w=%d before=0x%08x after=0x%08x", r, (unsigned)before, (unsigned)after);
 }
 
 
@@ -190,7 +168,7 @@ static int apply_amfi_patches(task_t tfp0, kptr_t kbase)
 {
     uint32_t enforce = 0;
     if (kread32(tfp0, kbase, P_PROC_ENFORCE, &enforce) == 0 && enforce == 0) {
-        tlog("TESSERA-AMFI already patched");
+        NSLog(@"TESSERA-AMFI already patched");
         return 0;
     }
     static const unsigned char csflags_blob[18] = {
@@ -228,7 +206,7 @@ static int apply_amfi_patches(task_t tfp0, kptr_t kbase)
     uint32_t a = 0, b = 0;
     kread32(tfp0, kbase, P_AMFI_VNODE_EXEC, &a);
     kread32(tfp0, kbase, P_CSOPS, &b);
-    tlog("TESSERA-AMFI bad=%d exec=0x%08x csops=0x%08x slide=0x%x",
+    NSLog(@"TESSERA-AMFI bad=%d exec=0x%08x csops=0x%08x slide=0x%x",
           bad, (unsigned)a, (unsigned)b, (unsigned)kslide_of(kbase));
     return bad;
 }
@@ -249,7 +227,7 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
     mach_vm_size_t outsize = 0;
     kern_return_t kr = mach_vm_read_overwrite(tfp0, (mach_vm_address_t)kbase, 4,
                                               (mach_vm_address_t)&magic, &outsize);
-    tlog("TESSERA-CB tfp0=0x%x kbase=0x%x kr=%d magic=0x%x uid=%d euid=%d payload=%u",
+    NSLog(@"TESSERA-CB tfp0=0x%x kbase=0x%x kr=%d magic=0x%x uid=%d euid=%d payload=%u",
           (unsigned)tfp0, (unsigned)kbase, (int)kr, magic, getuid(), geteuid(), g_len);
 
     setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1);
@@ -262,14 +240,14 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
     patch_mount(tfp0, kbase);
     apply_amfi_patches(tfp0, kbase);
     int rw = remount_rootfs_rw();
-    tlog("TESSERA-ROOTFS rw=%d dpkg=%d procyon=%d", rw,
+    NSLog(@"TESSERA-ROOTFS rw=%d dpkg=%d procyon=%d", rw,
           access("/usr/bin/dpkg", X_OK), access("/var/root/procyon/stage3.bin", F_OK));
 
-    if (!g_data || g_len < 8) { tlog("TESSERA-FAIL empty payload"); return KERN_FAILURE; }
+    if (!g_data || g_len < 8) { NSLog(@"TESSERA-FAIL empty payload"); return KERN_FAILURE; }
 
     char payload_path[560];
     snprintf(payload_path, sizeof payload_path, "%s/payload.bin", dir);
-    tlog("TESSERA-PAYLOAD write %u r=%d", g_len, write_all(payload_path, g_data, g_len));
+    NSLog(@"TESSERA-PAYLOAD write %u r=%d", g_len, write_all(payload_path, g_data, g_len));
 
     char paths[NITEMS][640];
     char stage0_path[640] = {0};
@@ -278,65 +256,65 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
     size_t off = 0;
     while (off + 4 <= g_len) {
         uint32_t nl = le32(g_data + off); off += 4;
-        if (off + nl + 4 > g_len || nl == 0 || nl > 200) { tlog("TESSERA-FAIL bad name len %u", nl); break; }
+        if (off + nl + 4 > g_len || nl == 0 || nl > 200) { NSLog(@"TESSERA-FAIL bad name len %u", nl); break; }
         char name[201]; memcpy(name, g_data + off, nl); name[nl] = 0; off += nl;
         uint32_t dl = le32(g_data + off); off += 4;
-        if (off + dl > g_len) { tlog("TESSERA-FAIL bad data len for %s", name); break; }
+        if (off + dl > g_len) { NSLog(@"TESSERA-FAIL bad data len for %s", name); break; }
         const unsigned char *body = g_data + off; off += dl;
         const char *sha = sha_for(name, nl);
-        if (!sha) { tlog("TESSERA-FAIL unknown %s", name); continue; }
-        if (!sha256_ok(body, dl, sha)) { tlog("TESSERA-FAIL sha %s", name); continue; }
+        if (!sha) { NSLog(@"TESSERA-FAIL unknown %s", name); continue; }
+        if (!sha256_ok(body, dl, sha)) { NSLog(@"TESSERA-FAIL sha %s", name); continue; }
         if (strncmp(name, "com.staturnz.procyon", 20) == 0 &&
             access("/var/root/procyon/stage3.bin", F_OK) == 0) {
-            tlog("TESSERA-SKIP procyon (untether already staged)");
+            NSLog(@"TESSERA-SKIP procyon (untether already staged)");
             continue;
         }
         if (strcmp(name, PROCYON_NAME) == 0) {
             snprintf(procyon_path, sizeof procyon_path, "%s/%s", dir, name);
             int wr = write_all(procyon_path, body, dl);
-            tlog("TESSERA-PROCYON file n=%u r=%d", dl, wr);
+            NSLog(@"TESSERA-PROCYON file n=%u r=%d", dl, wr);
             if (wr != 0) procyon_path[0] = 0;
             continue;
         }
         if (strcmp(name, STAGE0_NAME) == 0) {
             snprintf(stage0_path, sizeof stage0_path, "%s/%s", dir, name);
             int wr = write_all(stage0_path, body, dl);
-            tlog("TESSERA-STAGE0 file n=%u r=%d", dl, wr);
+            NSLog(@"TESSERA-STAGE0 file n=%u r=%d", dl, wr);
             if (wr != 0) stage0_path[0] = 0;
             continue;
         }
         if (npaths >= (int)NITEMS) break;
         snprintf(paths[npaths], sizeof paths[npaths], "%s/%s", dir, name);
         int wr = write_all(paths[npaths], body, dl);
-        tlog("TESSERA-DEB %s n=%u r=%d", name, dl, wr);
+        NSLog(@"TESSERA-DEB %s n=%u r=%d", name, dl, wr);
         if (wr == 0) npaths++;
     }
 
     if (procyon_path[0] && access("/var/root/procyon/stage3.bin", F_OK) != 0) {
         int er = extract_tgz(procyon_path, "/");
-        tlog("TESSERA-STAGE1 extract rc=%d procyon=%d loader=%d",
+        NSLog(@"TESSERA-STAGE1 extract rc=%d procyon=%d loader=%d",
               er, access("/var/root/procyon/stage3.bin", F_OK),
               access("/usr/libexec/wifiFirmwareLoaderLegacy", F_OK));
     }
 
     if (stage0_path[0] && (access("/usr/bin/dpkg", X_OK) != 0 ||
         access("/var/tmp/tessera/force-stage0", F_OK) == 0)) {
-        tlog("TESSERA-STAGE0 extract start");
+        NSLog(@"TESSERA-STAGE0 extract start");
         int er = extract_tgz(stage0_path, "/");
-        tlog("TESSERA-STAGE0 extract rc=%d dpkg=%d", er, access("/usr/bin/dpkg", X_OK));
+        NSLog(@"TESSERA-STAGE0 extract rc=%d dpkg=%d", er, access("/usr/bin/dpkg", X_OK));
     } else {
-        tlog("TESSERA-STAGE0 skipped (dpkg=%d)", access("/usr/bin/dpkg", X_OK));
+        NSLog(@"TESSERA-STAGE0 skipped (dpkg=%d)", access("/usr/bin/dpkg", X_OK));
     }
 
     if (access("/usr/bin/dpkg", X_OK) != 0) {
         if (access("/var/root/procyon/stage3.bin", F_OK) == 0)
-            tlog("TESSERA-STAGE1-REBOOT untether staged; reboot, then run again");
+            NSLog(@"TESSERA-STAGE1-REBOOT untether staged; reboot, then run again");
         else
-            tlog("TESSERA-STAGE1-FAIL untether missing");
+            NSLog(@"TESSERA-STAGE1-FAIL untether missing");
         return KERN_SUCCESS;
     }
 
-    if (npaths == 0) { tlog("TESSERA-FAIL no verified debs"); return KERN_FAILURE; }
+    if (npaths == 0) { NSLog(@"TESSERA-FAIL no verified debs"); return KERN_FAILURE; }
 
     char logp[560];
     snprintf(logp, sizeof logp, "%s/install.log", dir);
@@ -351,7 +329,7 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
     int st = -1;
     for (int attempt = 1; attempt <= 3; attempt++) {
         st = run(argv, logp);
-        tlog("TESSERA-DPKG attempt %d status=%d", attempt, st);
+        NSLog(@"TESSERA-DPKG attempt %d status=%d", attempt, st);
         if (st == 0) break;
         sleep(2);
     }
@@ -361,7 +339,7 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
     int fd = open("/etc/apt/sources.list.d/breakfast.list", O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd >= 0) { (void)!write(fd, src, strlen(src)); close(fd); }
 
-    tlog("TESSERA-DONE dpkg=%d apt=%d breakfast=%d", st,
+    NSLog(@"TESSERA-DONE dpkg=%d apt=%d breakfast=%d", st,
           access("/usr/bin/apt-get", X_OK),
           access("/Applications/Breakfast.app/Breakfast", X_OK));
     return st == 0 ? KERN_SUCCESS : KERN_FAILURE;
@@ -375,12 +353,12 @@ int run_v0rtex_payload(unsigned char *data, unsigned len)
     offsets_t *off = get_offsets();
     if (!off) { NSLog(@"V0RTEX-NOOFF"); return -1; }
     NSLog(@"V0RTEX-START base=0x%x payload=%u ver=%s", (unsigned)off->base, len, off->version);
-    tlog("V0RTEX enter kbase=0x%x", (unsigned)off->base);
+    NSLog(@"V0RTEX enter kbase=0x%x", (unsigned)off->base);
     kern_return_t kr = KERN_FAILURE;
     for (int attempt = 1; attempt <= 5; attempt++) {
-        tlog("V0RTEX attempt %d", attempt);
+        NSLog(@"V0RTEX attempt %d", attempt);
         kr = v0rtex(off, v0_cb, NULL);
-        tlog("V0RTEX attempt %d kr=%d", attempt, (int)kr);
+        NSLog(@"V0RTEX attempt %d kr=%d", attempt, (int)kr);
         if (kr == KERN_SUCCESS) break;
         usleep(200000);
     }
@@ -403,7 +381,7 @@ int tessera_map_test(void)
                      getuid(), geteuid(), tmp);
     int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
     if (fd >= 0) { (void)!write(fd, line, (size_t)n); close(fd); }
-    tlog("TESSERA-MAP-ENTRY ok uid=%d euid=%d n=%d fd=%d", getuid(), geteuid(), n, fd);
+    NSLog(@"TESSERA-MAP-ENTRY ok uid=%d euid=%d n=%d fd=%d", getuid(), geteuid(), n, fd);
     return 0x5E55E4A;
 }
 
@@ -414,7 +392,7 @@ int tessera_remount_test(void)
     struct statfs fs;
     int r1 = statfs("/", &fs);
     int e1 = errno;
-    tlog("RM statfs r=%d errno=%d flags=0x%x type=%s dir=%s",
+    NSLog(@"RM statfs r=%d errno=%d flags=0x%x type=%s dir=%s",
           r1, e1, fs.f_flags, fs.f_fstypename, fs.f_mntonname);
 
     struct statfs a;
@@ -423,15 +401,15 @@ int tessera_remount_test(void)
     errno = 0;
     int r2 = mount(a.f_fstypename, a.f_mntonname, MNT_UPDATE, &a);
     int e2 = errno;
-    tlog("RM mount(type,dir) r=%d errno=%d", r2, e2);
+    NSLog(@"RM mount(type,dir) r=%d errno=%d", r2, e2);
 
     errno = 0;
     int r3 = mount("hfs", "/", MNT_UPDATE, &a);
     int e3 = errno;
-    tlog("RM mount(hfs,/) r=%d errno=%d", r3, e3);
+    NSLog(@"RM mount(hfs,/) r=%d errno=%d", r3, e3);
 
     struct statfs b;
     if (statfs("/", &b) == 0)
-        tlog("RM after flags=0x%x ro=%d", b.f_flags, !!(b.f_flags & MNT_RDONLY));
+        NSLog(@"RM after flags=0x%x ro=%d", b.f_flags, !!(b.f_flags & MNT_RDONLY));
     return 0x524d;
 }

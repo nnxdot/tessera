@@ -3,6 +3,7 @@
 .text
 .globl _tessera_loader
 _tessera_loader:
+    @ mmap(NULL, len, RW, MAP_PRIVATE|MAP_ANON, -1, 0)
     ldr     r4, L_mmap
     mov     r0, #0
     ldr     r1, L_len
@@ -17,6 +18,7 @@ _tessera_loader:
     cmp     r7, #0
     blt     8f
 
+    @ copy the image
     ldr     r8, L_src
     ldr     r9, L_len
     mov     r10, r7
@@ -25,6 +27,7 @@ _tessera_loader:
     subs    r9, r9, #1
     bne     1b
 
+    @ rebases: table at src + 0x10000
     ldr     r8, L_src
     add     r8, r8, #0x10000
     ldr     r9, L_nreb
@@ -35,14 +38,13 @@ _tessera_loader:
     subs    r9, r9, #1
     bne     2b
 
-    @ __TEXT 0..0xc000 -> RX
+    @ __TEXT RX, __DATA RW
     ldr     r4, L_mprot
     mov     r0, r7
     mov     r1, #0xc000
     mov     r2, #5
     blx     r4
     mov     r8, r0
-    @ __DATA 0xc000..0x10000 -> RW
     ldr     r4, L_mprot
     add     r0, r7, #0xc000
     mov     r1, #0x4000
@@ -50,6 +52,7 @@ _tessera_loader:
     blx     r4
     add     r8, r8, r0
 
+    @ syslog(3, "T%x %x", base, mprotect_rc)
     mov     r0, #3
     adr     r1, L_fmt
     mov     r2, r7
@@ -57,13 +60,14 @@ _tessera_loader:
     ldr     r4, L_syslog
     blx     r4
 
+    @ sys_cache_control(2, base, len)
     ldr     r4, L_sysc
     mov     r0, #2
     mov     r1, r7
     ldr     r2, L_len
     blx     r4
 
-    @ give the image a real stack: mmap(NULL, stksz, RW, flags, -1, 0)
+    @ fresh stack: mmap(NULL, stksz, RW, flags, -1, 0)
     ldr     r4, L_mmap
     mov     r0, #0
     ldr     r1, L_stksz
@@ -76,6 +80,14 @@ _tessera_loader:
     add     sp, sp, #8
     cmp     r0, #0
     blt     6f
+    mov     r8, r0
+    mov     r0, #3
+    adr     r1, L_fmt
+    mov     r2, r7
+    mov     r3, r8
+    ldr     r4, L_syslog
+    blx     r4
+    mov     r0, r8
     mov     sp, r0
     ldr     r1, L_stksz
     add     sp, sp, r1
@@ -86,11 +98,7 @@ _tessera_loader:
     ldr     r0, L_payload
     ldr     r1, L_plen
     blx     r4
-    mov     r2, r0
-    mov     r0, #3
-    adr     r1, L_done
-    ldr     r4, L_syslog
-    blx     r4
+
 7:  b       7b
 
 8:  ldr     r4, L_err
@@ -120,4 +128,3 @@ L_stksz:   .word 0x1111110d
 
 L_fmt:     .asciz "T%x %x"
 L_fmt2:    .asciz "F%x %x"
-L_done:    .asciz "TD %x"
