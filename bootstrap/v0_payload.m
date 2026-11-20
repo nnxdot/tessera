@@ -946,28 +946,58 @@ int tessera_run(unsigned char *data, unsigned len)
         }
         if (hfsmp2) {
             kvread32(tp, hfsmp2, &fl);
+            /* one-shot struct dump for offline analysis (read-only) */
+            {
+                char dl[200];
+                snprintf(dl, sizeof dl, "DUMP hfsmp=0x%x mp=0x%x", hfsmp2, mp);
+                tf_mlog(dl);
+                for (uint32_t o = 0; o < 0x300; o += 16) {
+                    char line[200]; int n = 0;
+                    n += snprintf(line + n, sizeof line - n, "D%03x:", o);
+                    for (uint32_t k = 0; k < 16; k += 4) {
+                        uint32_t v = 0;
+                        kvread32(tp, hfsmp2 + o + k, &v);
+                        n += snprintf(line + n, sizeof line - n, " %08x", v);
+                    }
+                    tf_mlog(line);
+                }
+                tf_mlog("DUMP end");
+            }
             char vl[200];
-            /* Locate vcbAtrb by value, not by a guessed offset: an HFS+
-               attribute word lives in the low 14 bits and a journaled rootfs
-               has 0x2000 (kHFSVolumeJournaled) set.  Log every candidate,
-               then clear kHFSVolumeUnmountedMask (0x100) on it. */
+            /* Read the on-disk volume header to learn the real attribute
+               value, then find the same word inside the hfsmount.  That
+               locates vcbAtrb without guessing an offset. */
+            unsigned char vh[512];
+            uint32_t atrb_disk = 0;
+            int dfd = open("/dev/disk0s1s1", O_RDONLY);
+            if (dfd >= 0) {
+                if (pread(dfd, vh, 512, 1024) == 512) {
+                    atrb_disk = (uint32_t)vh[4] | ((uint32_t)vh[5] << 8) |
+                                ((uint32_t)vh[6] << 16) | ((uint32_t)vh[7] << 24);
+                }
+                close(dfd);
+            }
+            snprintf(vl, sizeof vl, "hfs: disk atrb=0x%08x sig=%02x%02x", (unsigned)atrb_disk, vh[0], vh[1]);
+            tf_mlog(vl);
             uint32_t at_off = 0, at_val = 0;
-            for (uint32_t off = 0x08; off < 0x200; off += 4) {
+            for (uint32_t off = 0x08; off < 0x400; off += 4) {
                 uint32_t v = 0;
                 if (kvread32(tp, hfsmp2 + off, &v) != 0) continue;
-                if ((v & 0x2000u) && (v & 0xffffc000u) == 0) {
+                if (atrb_disk && (v == atrb_disk || v == (atrb_disk & ~0x100u))) {
                     if (!at_off) { at_off = off; at_val = v; }
-                    snprintf(vl, sizeof vl, "hfs: cand@0x%x=0x%08x", off, v);
+                    snprintf(vl, sizeof vl, "hfs: atrb match@0x%x=0x%08x", off, v);
                     tf_mlog(vl);
                 }
             }
+            if (!at_off) { at_off = 0xb4; at_val = 0; kvread32(tp, hfsmp2 + 0xb4, &at_val); }
             if (at_off) {
-                snprintf(vl, sizeof vl, "hfs: atrb@0x%x=0x%08x", at_off, at_val);
-                tf_mlog(vl);
-                kvwrite32(tp, hfsmp2 + at_off, at_val & ~0x100u);
+                /* clear every lock/clean bit: software lock 0x8000, unmounted
+                   0x100, hardware lock 0x1 - the volume must not be locked or
+                   HFS treats it as read-only even with MNT_RDONLY cleared. */
+                kvwrite32(tp, hfsmp2 + at_off, at_val & ~(0x8000u | 0x100u | 0x1u));
                 uint32_t nv = 0;
                 kvread32(tp, hfsmp2 + at_off, &nv);
-                snprintf(vl, sizeof vl, "hfs: atrb -> 0x%08x", nv);
+                snprintf(vl, sizeof vl, "hfs: atrb@0x%x -> 0x%08x", at_off, nv);
                 tf_mlog(vl);
             } else {
                 tf_mlog("hfs: no attribute word found");

@@ -6911,3 +6911,39 @@ Two facts still missing:
    entry, log `statfs("/")` and `access("/", R_OK)` before mounting, and retry
    `mount` after creating a vnode by path (e.g. `stat("/")`), to see whether the
    EFAULT depends on the exploit's process state rather than the arguments.
+
+## 139. hfsmount dump: vcbAtrb is at +0xb4 = 0x80002000, but the write does not stick
+
+The struct dump taken on device (read-only) maps cleanly onto `struct hfsmount`
+from hfs.h:
+
+    +0x00 hfs_flags        0xa18035
+    +0x04 hfs_logical_block_size 0x1000
+    +0x08 hfs_logical_block_count 0xa5459  (676953 blocks)
+    +0x30 hfs_mp           == struct mount
+    +0x6c hfs_uid / +0x70 hfs_gid  0x63 (99)
+    +0x74 hfs_dir_mask/file_mask 0x01ed, 0x01ed
+    +0xb0 signature area   0x0001482b  (H+ byte-swapped)
+    +0xb4 attributes       0x80002000  = kHFSVolumeJournaled (0x2000) |
+                                        kHFSVolumeSoftwareLock (0x8000)
+    +0xf8 volume name      "Greensburg14G60…"
+
+So the volume **is** journaled (my earlier 0..0x200 scan for 0x2000 missed it
+because the word sits at 0xb4 inside a range I excluded) and it carries the
+**software-lock** bit, which is exactly what would make HFS refuse writes while
+`mount()`-level flags say rw.
+
+Problem: writing `(0x80002000 & ~(0x8000|0x100|0x1)) = 0x2000` to hfsmp+0xb4
+and reading it straight back returns `0x80002000` unchanged, while writing
+hfsmp+0x00 (`hfs_flags`) in the same object *does* take (`0xa18035 ->
+0xa18034`).  Two fields, same page, one write sticks and the other does not -
+so either +0xb4 is not the live attribute word (a copy is used elsewhere, e.g.
+the in-memory `hfs_vcb` vs the struct field) or the write is being reverted by
+HFS between the write and the read.
+
+Next session starts here: dump around +0xb0..+0xc0 *before and after* the write
+in the same run (the dump already exists), and try the neighbouring words
+(0xb0/0xb8) with the same before/after.  Also check whether HFS keeps the
+authoritative attributes in `hfs_vcb` (the HFS+ volume header struct) rather
+than in the scalar field the header names `vcbAtrb`; the "Greensburg…" string at
++0xf8 suggests an embedded on-disk VH copy further down the struct.
