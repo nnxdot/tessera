@@ -6690,3 +6690,41 @@ cleanly (`RESULT noland`) instead of corrupting unrelated allocations.
 Combined with the earlier fixes (correct retry navigation, MAP_JIT loader,
 payload-free flag test) this is the configuration to test: `run_up4.html`
 served locally, entry `tessera_up`, no payload.
+
+## 131. Route A design: patch an uncalled JIT function, then call it
+
+Goal: remove the ROP-chain/loader variables from the first native call so an
+attempt either lands or fails deterministically.
+
+The page already computes, from a single addrof:
+
+    obj0 = probe (Uint32Array), obj1 = fn (JSFunction)
+    fn + 0x14 = m_executable
+    m_executable + 0x14 = m_jitCode
+    m_jitCode + 0x0c = code start (Thumb bit set)
+
+and `p = *(probe + 0x10)` is probe's backing-store address.
+
+Design:
+
+1. Use an **uncalled** `function fx(a,b,c){return a+b+c;}` as obj1.  A function
+   that was never executed has no stale I-cache lines, so patching its entry
+   takes effect without `sys_icache_invalidate` (which a page cannot call).
+2. Build the loader blob exactly as `scw` does today (mkprod already patches
+   mmap/mprotect/sysc/syslog, src=dylibData, len=V0MAP.size, entry=V0MAP.run,
+   payload/plen, rebase table+count, JIT flags), but set the destination word
+   (`scw[203]`) to 0 so the blob takes its `mmap(RWX, MAP_JIT)` path first.
+3. Forge a writable view over `codeAddr = gCode & ~1` with
+   `G.buildFakeTA(s, p, hdr, codeAddr, blob.length)` and copy the blob words
+   into it (`ta[i] = blob[i]`).  JSC's JIT pages are RWX on 32-bit iOS 10, so a
+   JS-level store is enough.
+4. Call `fx()` — control goes straight into the blob, which maps 160 KB of
+   MAP_JIT memory, copies + rebases the dylib image, and calls
+   `dylib + V0MAP.run` with (payload, len).  No fake-object ROP chain, no
+   `poolStart` read, no loader-in-the-pool race.
+
+What this does and does not fix: it removes the pool/loader/exec variables from
+the call path, but the addrof that yields `s`, `p` and `gCode` still comes from
+the CVE-2017-7117 UAF, so the groom remains the one probabilistic step.  The
+1 MB drain/pin in §130 exists to push that step towards deterministic; the two
+together are the on-device path that has not yet been tried.
