@@ -946,6 +946,31 @@ int tessera_run(unsigned char *data, unsigned len)
         }
         if (hfsmp2) {
             kvread32(tp, hfsmp2, &fl);
+            /* Diagnostic: is +0xb4 a live field (write sticks) or a copy
+               (write re-appears), and is the page writable at all? */
+            {
+                uint32_t p0 = 0, p4 = 0, p8 = 0, pc = 0;
+                kvread32(tp, hfsmp2 + 0xb0, &p0);
+                kvread32(tp, hfsmp2 + 0xb4, &p4);
+                kvread32(tp, hfsmp2 + 0xb8, &p8);
+                kvread32(tp, hfsmp2 + 0xbc, &pc);
+                char bl[200];
+                snprintf(bl, sizeof bl, "diag PRE  b0=%08x b4=%08x b8=%08x bc=%08x",
+                         (unsigned)p0, (unsigned)p4, (unsigned)p8, (unsigned)pc);
+                tf_mlog(bl);
+                kvwrite32(tp, hfsmp2 + 0xb4, 0x00002000u);
+                uint32_t r4 = 0;
+                kvread32(tp, hfsmp2 + 0xb4, &r4);
+                kvwrite32(tp, hfsmp2 + 0xb8, 0xdeadbeefu);
+                uint32_t r8 = 0;
+                kvread32(tp, hfsmp2 + 0xb8, &r8);
+                kvwrite32(tp, hfsmp2 + 0xb8, p8);   /* restore */
+                uint32_t r4b = 0;
+                kvread32(tp, hfsmp2 + 0xb4, &r4b);
+                snprintf(bl, sizeof bl, "diag W b4->%08x b8->%08x b4again=%08x",
+                         (unsigned)r4, (unsigned)r8, (unsigned)r4b);
+                tf_mlog(bl);
+            }
             /* one-shot struct dump for offline analysis (read-only) */
             {
                 char dl[200];

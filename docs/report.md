@@ -6947,3 +6947,45 @@ in the same run (the dump already exists), and try the neighbouring words
 authoritative attributes in `hfs_vcb` (the HFS+ volume header struct) rather
 than in the scalar field the header names `vcbAtrb`; the "Greensburg…" string at
 +0xf8 suggests an embedded on-disk VH copy further down the struct.
+
+## 140. All in-memory gates cleared, writes still not durable - the device vnode
+
+The diagnostic settled the offset question and the write path:
+
+    diag PRE  b0=0001482b b4=80002000 b8=00000027 bc=d58f1da6
+    diag W    b4->00002000  b8->deadbeef  b4again=00002000
+    hfs: atrb@0xb4 -> 0x00002000
+    phase1 rc=0 errs=0 fsync=0 stage3=0 loader->/usr/sbin/racoon
+
+So `vcbAtrb` is genuinely at `hfsmount+0xb4`, the store sticks, and on that run
+every gate we know of was off at once:
+
+    MNT_RDONLY, MNTK_TYPENAME_OVERRIDE, MNTK_WANTRDWR,
+    HFS_READ_ONLY, HFS_RDONLY_DOWNGRADE,
+    vcbAtrb & (kHFSVolumeSoftwareLock|kHFSVolumeUnmounted|kHFSVolumeHardwareLock)
+
+and the next boot still reports `run … procyon=0 mark=-1`.
+
+Conclusion: the writes are being accepted by the VFS and are not reaching the
+volume, and no in-memory flag changes that.  The remaining explanation is the
+one the second analysis flagged early: at boot the root device vnode
+(`hfsmp->hfs_devvp`) is opened **FREAD only**, and only `mount_common`'s update
+path reopens it `FREAD|FWRITE` (vfs_syscalls.c:846).  In-memory flag pokes
+cannot reopen a device vnode.
+
+Therefore the whole problem reduces to **making `mount("hfs","/",MNT_UPDATE,…)`
+work from this process**.  Today it returns EFAULT for every argument shape
+tried (NULL, kernel 0x28 struct, inline-fspec struct, stack strings), yet it
+returned 0 once with identical code, so it is not structurally forbidden.
+
+Next session is a single investigation with a clear target:
+
+1. log `errno` from `access("/", R_OK)`, `statfs("/")`, and `open("/", O_RDONLY)`
+   immediately before the mount, to see whether path resolution works at all in
+   this process (a bogus root/cwd would make `namei` return EFAULT);
+2. try the mount from a `fork()`ed child (clean fd table, same uid/creds);
+3. if `namei` is the problem, pass a path to a *known* vnode, e.g. `"/usr"`, or
+   obtain one via `realpath("/")` first;
+4. if mount remains impossible, the fallback is a kernel-text patch: patch the
+   `FREAD` check in `bdevopen`/`hfs_mountfs` (we have physmap + text writes, and
+   the exact syscall disassembly of mount(2) from the 8 MB dump).
