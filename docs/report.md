@@ -6216,3 +6216,29 @@ The flag trick is proven equivalent *at the checked branch* and the write is
 proven; whether stock `hfs_mount_update` then succeeds can only be tested on
 a real stock boot.  If it does not, the fallbacks are procyon's physical-map
 write or a `pmap_protect` KCALL from inside `v0rtex`, both much larger.
+
+## 119. Production build and live site green; ready for stock
+
+The production payload (`v0_payload.m`, entry `V0MAP.entry`) was rebuilt with
+the stage-1 changes and run twice on the lab boot: once from the local server
+and once as the real 20 MB page from `https://tessera.nnx.fyi/b/<token>/run.html`.
+Both runs completed in one attempt:
+
+    TESSERA-CB tfp0=0x304007 kbase=0x85c01000 kr=0 magic=0xfeedface uid=0 euid=0
+    TESSERA-AMFI stock=0 proc_enforce=0x0 (deferred)
+    TESSERA-MOUNTFLAGS clear w=0 / before=0x0480d008
+    TESSERA-ROOTFS rw=0 dpkg=0 procyon=0
+    TESSERA-PAYLOAD write 20031699 r=0
+    ... stage0 + 5 debs r=0, procyon skipped (already staged) ...
+    TESSERA-DPKG attempt 1 status=0
+    TESSERA-DONE dpkg=0 apt=0 breakfast=0
+    V0RTEX-DONE kr=0
+
+`file:v0rtex.dylib`, `file:v0map.js` and `file:run.html` were re-uploaded to
+KV; all three match the local builds by SHA-256 over HTTPS.
+
+The only untested stock-specific step is whether clearing `MNT_ROOTFS`
+lets `hfs_mount_update` through on an unpatched kernel.  The checked branch
+and the called function were reviewed offline: the latter only consumes
+`mnt_flag & 4` (0x80101d72), so the bypass is the same control flow the
+proven text patch produces.
