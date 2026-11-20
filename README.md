@@ -64,6 +64,23 @@ v0rtex/LICENSE                 v0rtex is MIT (Siguza)
 artifacts/v0rtex.dylib         built armv7 iOS 10.3.3 dylib (this device)
 ```
 
+
+## Bootstrap and Cydia-free install
+
+`bootstrap/` contains the post-exploit installer. After v0rtex, the
+WebContent process has the kernel's credentials (`uid 0`, unsandboxed), so the
+callback can install packages directly with `dpkg`:
+
+- `bootstrap/v0_install.m` reads the APT + Breakfast debs from WebContent's
+  `TMPDIR/tessera/` and installs them.
+- `bootstrap/stage-debs.sh` downloads and stages those debs.
+- `bootstrap/README.md` records the verified syslog and the iOS 10 `dlopen`
+  size limit (do not embed the debs in the dylib).
+
+On the test device Cydia was purged and Breakfast became the only package
+manager; a later run with apt7/Breakfast removed reinstalled them from the
+exploit (`TESSERA-DPKG status=0`).
+
 ## Chain notes
 
 1. **CVE-2017-7117.** The `for-in` index variable mutated inside a nested

@@ -5651,3 +5651,74 @@ same as in the original v0rtex.
    round-trip) (section 105).
 
 Links 3, 4 and 5 now exist on the actual iPhone5,1 / iOS 10.3.3 device.
+
+## 106. Breakfast as the only package manager, and bootstrap from the exploit
+
+### Level 1: Cydia removed, Breakfast installed, APT restored
+
+The device had `dpkg` 1.18.10 but no `apt7` binaries (Cydia was present and
+inert). `apt7` 0.7.25.3-9 and `berkeleydb` 4.6.21-5 were fetched from
+`https://apt.saurik.com/debs/` and installed with `dpkg`. Breakfast 1.1.0 was
+installed from `http://apps.nnx.fyi/repo/`, its setuid helper verified
+(`-rwsr-xr-x`), and the repo refresh works:
+
+    Get:1 http://apps.nnx.fyi ./ Release [834B]
+    Get:2 http://apps.nnx.fyi ./ Packages [2903B]
+    com.breakfast.app:
+      Installed: 1.1.0
+      Candidate: 1.1.0
+
+Cydia was then purged (`dpkg --purge cydia cydia-lproj`): its app, startup
+daemon, lists, sources and keys are gone; `dpkg` and `apt7` remain. Breakfast
+is the only package manager. Device SSH listens on **port 2222** (use
+`iproxy <host> 2222`).
+
+### Level 3: root + unsandboxed from the exploit, then install the bootstrap
+
+v0rtex replaces `proc->p_ucred` with `kern_ucred` and calls `setuid(0)` before
+the callback. A write test from WebContent's callback (device syslog):
+
+    TESSERA-CB tfp0=0x304107 kbase=0x9da01000 kr=0 magic=0xfeedface uid=0 euid=0
+    TESSERA-MKDIR r=-1 errno=17
+    TESSERA-OPEN fd=4 errno=0
+    TESSERA-WROTE n=13 errno=0
+    TESSERA-READBACK n=13 'TESSERA-ROOT'
+    TESSERA-DPKG access=0 errno=0
+
+So the callback is uid 0, euid 0, can write `/usr/libexec`, and can execute
+`dpkg` - no separate sandbox patch is needed.
+
+The bootstrap installer (`bootstrap/v0_install.m`) reads five debs from
+WebContent's `TMPDIR/tessera/` and runs `dpkg -i --force-confdef
+--force-confold --force-depends` on them. With apt7, berkeleydb and Breakfast
+purged first, a successful run installed them from the exploit:
+
+    TESSERA-CB tfp0=0x304107 kbase=0x9da01000 kr=0 magic=0xfeedface uid=0 euid=0
+    TESSERA-DEB apt7-lib_0.7.25.3-14_iphoneos-arm.deb ok
+    TESSERA-DEB apt7-key_0.7.25.3-3_iphoneos-arm.deb ok
+    TESSERA-DEB berkeleydb_4.6.21-5_iphoneos-arm.deb ok
+    TESSERA-DEB apt7_0.7.25.3-9_iphoneos-arm.deb ok
+    TESSERA-DPKG status=0
+    TESSERA-SOURCE fd=4
+
+`/usr/bin/apt-get` was restored and `apt-cache policy` resolved Breakfast from
+the NNX repo. Breakfast itself was skipped in that run only because the staged
+file was named `com.breakfast.app.deb` instead of the versioned name; after
+renaming it, `dpkg -i` installed it and the app launched (`PID 276`).
+
+### dlopen size limit found while building the installer
+
+Embedding the 1.8 MB of debs in the dylib (`__DATA`) makes `dlopen` fail on
+iOS 10:
+
+    dlopen(...): no suitable image found ... cannot load 'v0rtex.dylib'
+    (segment outside of code signature)
+
+The same code with a small payload loads. The installer therefore keeps the
+dylib small and reads the debs from the container (or downloads them after
+v0rtex). `uicache` is not called inside the callback because it stops
+SpringBoard and can kill WebContent mid-callback; respring afterwards.
+
+v0rtex remains nondeterministic: successes were interleaved with
+`KERN_FAILURE` and kernel panics. The device is untethered, so a panic reboots
+and re-jailbreaks; retry with a fresh WebContent process.
