@@ -41,3 +41,20 @@ mapping self-test (logs uid/euid and writes a marker file).
 
 Inputs: iPhoneOS 10.3 SDK, armv7s dyld shared cache, v0rtex sources.
 Outputs: `out/v0rtex.dylib`, `out/v0map.js`, `run.html`.
+
+## Debug build
+
+`verify_payload.m` is a copy of `v0_payload.m` with two extra entries used
+while chasing the stock path:
+
+- `tessera_probe()` — prints `P1..P9`, calls `get_offsets()`,
+  `mach_task_self()`, `mach_host_self()`, `host_page_size()` and finally
+  `v0rtex()` with a logging callback.
+- `tessera_remount_test()` and `tessera_map_test()`.
+
+Build it exactly like the payload but from `verify_payload.m`, then point the
+page at `V0MAP.probe` (probe) or `V0MAP.entry` (real). Both are exported in
+`v0map.js` by `genjs.py`.
+
+**Never log with `vsnprintf` in this process** — any such call kills
+WebContent (section 116 of `docs/report.md`). Use `NSLog` only.
