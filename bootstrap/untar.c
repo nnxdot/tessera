@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <syslog.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -109,22 +110,22 @@ static int write_all(int fd, const unsigned char *buf, size_t n)
 
 int extract_tgz(const char *archive, const char *dst)
 {
-    if (zinit() != 0) { fprintf(stderr, "zlib unavailable\n"); return -1; }
+    if (zinit() != 0) { syslog(LOG_NOTICE, "zlib unavailable\n"); return -1; }
     gzFile gz = gzopen(archive, "rb");
 #ifdef NO_GZIP
-    fprintf(stderr, "open %s fd=%d errno=%d\n", archive, (int)gz, errno);
+    syslog(LOG_NOTICE, "open %s fd=%d errno=%d\n", archive, (int)gz, errno);
 #endif
-    if (!gz || (int)gz == -1) { fprintf(stderr, "open %s failed: %s\n", archive, strerror(errno)); return -1; }
+    if (!gz || (int)gz == -1) { syslog(LOG_NOTICE, "open %s failed: %s\n", archive, strerror(errno)); return -1; }
     unsigned char hdr[512];
     char longname[1024] = {0}, longlink[1024] = {0};
 
     for (;;) {
         int got = gzread(gz, hdr, 512);
 #ifdef NO_GZIP
-        fprintf(stderr, "hdr got=%d type=%c name=%.20s\n", got, got == 512 ? (char)hdr[156] : '?', hdr);
+        syslog(LOG_NOTICE, "hdr got=%d type=%c name=%.20s\n", got, got == 512 ? (char)hdr[156] : '?', hdr);
 #endif
         if (got == 0) break;
-        if (got != 512) { fprintf(stderr, "short header\n"); break; }
+        if (got != 512) { syslog(LOG_NOTICE, "short header\n"); break; }
         int zero = 1;
         for (int i = 0; i < 512; i++) if (hdr[i]) { zero = 0; break; }
         if (zero) break;
@@ -177,7 +178,7 @@ int extract_tgz(const char *archive, const char *dst)
 
         char path[MAXPATH];
         if (safe_join(path, sizeof path, dst, full) != 0) {
-            fprintf(stderr, "skip unsafe %s\n", full);
+            syslog(LOG_NOTICE, "skip unsafe %s\n", full);
         } else if (type == '5') {
             mkpath(path, 0755);
             remember_dir(path, mode ? mode : 0755);
@@ -187,18 +188,18 @@ int extract_tgz(const char *archive, const char *dst)
             char *slash = strrchr(parent, '/');
             if (slash) { *slash = 0; mkpath(parent, 0755); }
             unlink(path);
-            if (symlink(lnk, path) != 0) { g_untar_errors++; fprintf(stderr, "symlink %s: %s\n", path, strerror(errno)); }
+            if (symlink(lnk, path) != 0) { g_untar_errors++; syslog(LOG_NOTICE, "symlink %s: %s\n", path, strerror(errno)); }
         } else if (type == '1') {
             char target[MAXPATH];
             if (safe_join(target, sizeof target, dst, lnk) == 0) {
                 unlink(path);
-                if (link(target, path) != 0) { g_untar_errors++; fprintf(stderr, "link %s: %s\n", path, strerror(errno)); }
+                if (link(target, path) != 0) { g_untar_errors++; syslog(LOG_NOTICE, "link %s: %s\n", path, strerror(errno)); }
             }
         } else if (type == '0' || type == '\0' || type == '7') {
             char parent[MAXPATH];
             snprintf(parent, sizeof parent, "%s", path);
             char *slash = strrchr(parent, '/');
-            if (slash) { *slash = 0; if (mkpath(parent, 0755) != 0) { g_untar_errors++; fprintf(stderr, "mkdir %s: %s\n", parent, strerror(errno)); } }
+            if (slash) { *slash = 0; if (mkpath(parent, 0755) != 0) { g_untar_errors++; syslog(LOG_NOTICE, "mkdir %s: %s\n", parent, strerror(errno)); } }
             if (strstr(path, "/var/lib/dpkg/status") && access(path, F_OK) == 0) {
                 unsigned long long left = size;
                 unsigned char buf[65536];
@@ -210,7 +211,7 @@ int extract_tgz(const char *archive, const char *dst)
                 }
             } else {
                 int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, mode ? mode : 0644);
-                if (fd < 0) { g_untar_errors++; fprintf(stderr, "open %s: %s\n", path, strerror(errno)); }
+                if (fd < 0) { g_untar_errors++; syslog(LOG_NOTICE, "open %s: %s\n", path, strerror(errno)); }
                 else {
                     unsigned long long left = size;
                     unsigned char buf[65536];
@@ -244,7 +245,7 @@ int extract_tgz(const char *archive, const char *dst)
 #ifdef UNTAR_MAIN
 int main(int argc, char **argv)
 {
-    if (argc < 3) { fprintf(stderr, "usage: %s archive.tar.gz dest\n", argv[0]); return 2; }
+    if (argc < 3) { syslog(LOG_NOTICE, "usage: %s archive.tar.gz dest\n", argv[0]); return 2; }
     return extract_tgz(argv[1], argv[2]) == 0 ? 0 : 1;
 }
 #endif

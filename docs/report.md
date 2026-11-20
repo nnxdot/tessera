@@ -6341,3 +6341,44 @@ The last two attempts panicked inside/after the exploit's tail (the cleanup
 writes its ipc table; that cleanup is now skipped, and the run after that had
 no captured log because the USB syslog dropped across the reboot).  The
 phone reboots to stock each time; no state is persisted.
+
+## 123. The rootfs is writable with two mount-data writes
+
+Once sock_port gave a stable tfp0, the rootfs no longer needed the mount
+syscall and its text patch.  With kernel credentials and two writes to the
+live mount:
+
+    mp->mnt_flag      &= ~MNT_RDONLY          (0x1480d009 -> 0x1480d008)
+    mp->mnt_kern_flag &= ~MNTK_TYPENAME_OVERRIDE (0x08000000)
+
+`open("/usr/.tessera-w", O_CREAT)` succeeds (`fd=9 errno=0`) on a stock boot
+with no `mount()`, no HFS struct patching and no panic.  The earlier EINVAL
+was the VFS refusing writes on a mount whose flag was still read-only; the
+HFS volume itself accepts writes.
+
+The reliable stack is therefore:
+
+1. `sock_port_get_tfp0()` -> tfp0 + kbase (first try every run so far);
+2. pid-matched task-list walk -> steal `kernproc->p_ucred`; `setuid(0)`;
+3. clear the two mount flags above;
+4. extract procyon/`/usr` files;
+5. sync + reboot into the untether.
+
+## 124. Extractor failure and a headless boot
+
+Stage 1 is not done: the procyon tar extraction reports `errs=39` and
+`/var/root/procyon/stage3.bin` is missing even though `/usr` accepted a test
+create.  The untar error messages went to stderr (invisible); they are now
+routed to `syslog(3)` with path and errno.
+
+Because `var/` is a separate, always-writable partition, the extractor wrote
+procyon's `disabled.plist` (which disables SpringBoard and backboardd) while
+the rootfs half failed, leaving the phone at the Apple logo with launchd
+alive but no UI.  A restore recovered it.  Before the next stage-1 attempt
+the extractor must:
+
+- skip `./var` entries on the first pass (or write them last, only after the
+  rootfs files are verified), so a failed install can never disable the UI;
+- log the first failing path + errno so the cause of `errs=39` is visible;
+- reboot immediately after the attempt (clean), instead of returning into
+  the exploit's teardown, which can panic.
