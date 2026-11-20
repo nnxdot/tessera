@@ -53,7 +53,7 @@ done
 clang -target armv7-apple-ios10.3 -isysroot "$SDK" -marm -O2 -fno-objc-arc \
   -fno-stack-protector -D_FORTIFY_SOURCE=0 -DNO_GZIP -dynamiclib -I"$SRC" \
   -o "$OUT/v0rtex.dylib" \
-  "$SRC/v0rtex.m" "$SRC/offsets.m" "$PAYLOAD" ../physmap.m ../untar.c libc_stubs.s \
+  "$SRC/v0rtex.m" "$SRC/offsets.m" "$PAYLOAD" ../untar.c libc_stubs.s \
   "$OUT"/sp/*.o \
   -Wl,-undefined,dynamic_lookup
 

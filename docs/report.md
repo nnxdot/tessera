@@ -6826,3 +6826,55 @@ Route A (`run_jit3.html`: patch an uncalled function's JIT code, no fake-object
 call) removes the third stage; the run still died at `A2`, i.e. inside
 readSetup, before the chain was built.  So even with Route A the primitive is
 not one-tap stable: stages 1 and 2 each fail on their own.
+
+## 137. Where the persistence work stands (end of this session)
+
+Device results, in order:
+
+1. **The entry now runs end to end.** One load produced the first complete
+   first-stage run:
+
+       mnt_flag 0x1480d008 -> rw
+       mnt_data=0xc8f6b600 blk=0x1000 cnt=676953
+       hfs_flags=0xa18035
+       hfs: HFS_READ_ONLY cleared -> 0xa18034
+       phase1 rc=0 errs=0 fsync=0 stage3=0 loader->/usr/sbin/racoon
+
+   i.e. real hfsmount found at `mp+0x8b4` (validated by `hfs_mp == mp`, block
+   size 4096, 676953 blocks), flags cleared, file set extracted.
+
+2. **It does not persist.** The very next load still reports
+   `run … procyon=0 mark=-1`.  Clearing `MNT_RDONLY` + `HFS_READ_ONLY` is not
+   sufficient; the volume is never upgraded, so the journal/`vcbAtrb` state
+   makes the writes disappear at boot.
+
+3. **`mount("hfs","/",MNT_UPDATE,data)` returns EFAULT (errno 14)** on this
+   kernel from this process, for every argument shape tried: `NULL`, the
+   0x28-byte kernel struct, and the struct with an inline `fspec`.  Replacing
+   the `fstype`/`path` literals with stack buffers did not change it, so the
+   fault is inside mount(2) itself, not in our pointers.  One earlier run
+   returned `r=0 errno=0` with identical code, so the call is also
+   inconsistent - which is worth understanding before building on it.
+
+4. The "Storage is nearly full" banner that appears just before the reboot is
+   iOS reacting to the data partition filling up: each page load leaves a
+   6.5 MB tar in the renderer's TMPDIR and the session had also written an 8 MB
+   kernel dump to `/var/mobile/Media` (now deleted).  `/var/mobile/Media/kc.bin`
+   should not be produced again on this phone.
+
+Next steps, in order of value:
+
+- Understand the EFAULT: log `mount`'s neighbours (does `access("/")` succeed?
+  does `statfs("/")` work?), and try `mount` with a *fresh* vnode path obtained
+  from `getcwd()` rather than "/" - a sandbox denial on the root path would
+  surface as EFAULT here.
+- If mount(2) is unreachable, the manual route is the only one left: clear
+  `MNT_RDONLY`, `MNTK_TYPENAME_OVERRIDE`, `MNTK_WANTRDWR`, `HFS_READ_ONLY`,
+  `HFS_RDONLY_DOWNGRADE (0x80000)` and `vcbAtrb & 0x100`, with the volume
+  header located correctly (the current scan does not find it; `hfs_vcb` is
+  not within the first 0x2000 bytes of the hfsmount - find its real offset from
+  the HFS sources or by scanning for the `HFSJ`/`H+` signature while walking
+  the struct), then `fsync` and reboot-test.
+- Keep the proven call primitive (`run_go`: single groom attempt per fresh
+  document, matched `v0map`/dylib, image 0x24000) - it landed on the first try
+  twice in a row once the page and asset stamps matched.
