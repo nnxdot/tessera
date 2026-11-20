@@ -824,6 +824,7 @@ int tessera_stage1(unsigned char *data, unsigned len)
     return 0;
 }
 
+
 /* ---- Tessera phased install --------------------------------------------
    Phase 1 (rootfs half survives?): extract everything except procyon's
    SpringBoard-disable plist.  Nothing here can take the UI down, so the
@@ -1106,6 +1107,7 @@ int tessera_exdiag(unsigned char *data, unsigned len)
     return tessera_stage1(data, len);
 }
 
+
 /* Read-only verify: did the untether install and take over? */
 __attribute__((visibility("default")))
 int tessera_verify(void)
@@ -1148,6 +1150,7 @@ int tessera_verify(void)
     while (1) sleep(1);
     return 0xA1;
 }
+
 
 /* sock_port feasibility: WebContent must be able to create an AF_INET6
    socket and set its IPv6 options.  No kernel exploit here. */
@@ -1375,6 +1378,7 @@ int tessera_finish(unsigned char *data, unsigned len)
     return 0;
 }
 
+
 /* Read-only probe: dump the bytes around procyon's mount_patch site so the
    patch can be verified against the real kernel without mounting anything. */
 __attribute__((visibility("default")))
@@ -1425,6 +1429,7 @@ int tessera_probe(unsigned char *data, unsigned len)
     return 0;
 }
 
+
 /* Dump the kernel image (physical 0x80001000..+8 MB) to the media partition so
    the mount/HFS code can be disassembled offline instead of guessed at. */
 __attribute__((visibility("default")))
@@ -1462,6 +1467,7 @@ int tessera_dump(unsigned char *data, unsigned len)
     while (1) sleep(1);
     return 0;
 }
+
 
 /* Minimal test: is a rootfs write durable once HFS_READ_ONLY is cleared?
    No payload needed, so the JS heap stays small and the groom is reliable. */
@@ -1534,6 +1540,7 @@ int tessera_mark(unsigned char *data, unsigned len)
     while (1) sleep(1);
     return 0;
 }
+
 
 /* Corrected rootfs upgrade: clear MNT_RDONLY / MNTK_TYPENAME_OVERRIDE /
    MNTK_WANTRDWR, patch mount(2) so the root-mount branch skips the
@@ -1609,3 +1616,4 @@ int tessera_up(unsigned char *data, unsigned len)
     while (1) sleep(1);
     return 0;
 }
+

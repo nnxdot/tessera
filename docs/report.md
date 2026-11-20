@@ -6728,3 +6728,18 @@ the call path, but the addrof that yields `s`, `p` and `gCode` still comes from
 the CVE-2017-7117 UAF, so the groom remains the one probabilistic step.  The
 1 MB drain/pin in §130 exists to push that step towards deterministic; the two
 together are the on-device path that has not yet been tried.
+
+## 132. A stale v0map.js silently broke every chain attempt
+
+`V0MAP.size` (the mapped image size) and the dylib blob must come from the same
+build.  Safari kept a cached `v0map.js` from the 40-page build (0x28000) while
+the page downloaded the 36-page dylib (0x24000); the loader then copied/mapped
+past the image and the WebContent process died before any mark after START.
+
+Symptom that identifies it: the page prints `dyl=172032` (0x2A000 = 0x28000 +
+0x2000 padding) instead of `155648` (0x24000 + 0x2000).  Fix: serve
+`v0map.js?v=<build stamp>` exactly like `v0rtex.dylib?v=<stamp>`, and check the
+printed `dyl=` value before trusting a failed attempt.
+
+With that fixed the page consistently reaches `START`/`GW` again; the remaining
+probabilistic step is the CVE-2017-7117 groom, as in §129.5/§130.
