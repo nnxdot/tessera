@@ -931,45 +931,54 @@ int tessera_run(unsigned char *data, unsigned len)
         tf_mlog(mu);
     }
 
-    /* Find struct HFSPlusVolumeHeader inside the hfsmount (signature 'H+' or
-       'HX' at +0, version 4/5 at +2) and clear vcbAtrb bit 0x100 - the volume
-       was never marked clean, so the journal is discarded at boot. */
+    /* Manual upgrade, offsets straight from hfsmount (hfs.h):
+         hfs_flags   0x00  bit0 HFS_READ_ONLY, 0x80000 HFS_RDONLY_DOWNGRADE
+         hfs_mp      0x30  -> struct mount (validation)
+         vcbAtrb     0xb8  bit 0x100 kHFSVolumeUnmountedMask
+       The unmounted bit is why writes are thrown away at boot: the volume is
+       never marked clean, so the journal is not replayed. */
     {
-        uint32_t hfsmp2 = 0;
+        uint32_t hfsmp2 = 0, fl = 0, atrb = 0, hmp = 0;
         if (mp) kvread32(tp, mp + 0x8b4, &hfsmp2);
         if (hfsmp2 >= 0x80000000u) {
-            uint32_t hmp = 0;
             kvread32(tp, hfsmp2 + 0x30, &hmp);
             if (hmp != mp) hfsmp2 = 0;
         }
-        uint32_t vh = 0;
-        for (uint32_t off = 0; off < 0x2000 && hfsmp2 && !vh; off += 2) {
-            uint32_t sig = 0, ver = 0;
-            kvread32(tp, hfsmp2 + off, &sig);          /* reads 4 bytes */
-            sig &= 0xffffu;
-            ver = (sig >> 0);                          /* placeholder */
-            (void)ver;
-            uint32_t w = 0;
-            if (kvread32(tp, hfsmp2 + off, &w) != 0) continue;
-            uint16_t s16 = (uint16_t)(w & 0xffff);
-            uint16_t v16 = (uint16_t)((w >> 16) & 0xffff);
-            if ((s16 == 0x2b48 || s16 == 0x4858) && (v16 == 4 || v16 == 5)) { vh = hfsmp2 + off; break; }
-        }
-        if (vh) {
-            uint32_t atrb = 0;
-            kvread32(tp, vh + 4, &atrb);               /* vcbAtrb */
-            char vl[140];
-            snprintf(vl, sizeof vl, "vh=0x%x vcbAtrb=0x%08x", vh, (unsigned)atrb);
-            tf_mlog(vl);
-            if (atrb & 0x100u) {
-                kvwrite32(tp, vh + 4, atrb & ~0x100u);
-                uint32_t na = 0;
-                kvread32(tp, vh + 4, &na);
-                snprintf(vl, sizeof vl, "vh: cleared unmounted bit -> 0x%08x", (unsigned)na);
-                tf_mlog(vl);
+        if (hfsmp2) {
+            kvread32(tp, hfsmp2, &fl);
+            char vl[200];
+            /* Locate vcbAtrb by value, not by a guessed offset: an HFS+
+               attribute word lives in the low 14 bits and a journaled rootfs
+               has 0x2000 (kHFSVolumeJournaled) set.  Log every candidate,
+               then clear kHFSVolumeUnmountedMask (0x100) on it. */
+            uint32_t at_off = 0, at_val = 0;
+            for (uint32_t off = 0x08; off < 0x200; off += 4) {
+                uint32_t v = 0;
+                if (kvread32(tp, hfsmp2 + off, &v) != 0) continue;
+                if ((v & 0x2000u) && (v & 0xffffc000u) == 0) {
+                    if (!at_off) { at_off = off; at_val = v; }
+                    snprintf(vl, sizeof vl, "hfs: cand@0x%x=0x%08x", off, v);
+                    tf_mlog(vl);
+                }
             }
+            if (at_off) {
+                snprintf(vl, sizeof vl, "hfs: atrb@0x%x=0x%08x", at_off, at_val);
+                tf_mlog(vl);
+                kvwrite32(tp, hfsmp2 + at_off, at_val & ~0x100u);
+                uint32_t nv = 0;
+                kvread32(tp, hfsmp2 + at_off, &nv);
+                snprintf(vl, sizeof vl, "hfs: atrb -> 0x%08x", nv);
+                tf_mlog(vl);
+            } else {
+                tf_mlog("hfs: no attribute word found");
+            }
+            kvwrite32(tp, hfsmp2, fl & ~(1u | 0x80000u));
+            uint32_t fl2 = 0;
+            kvread32(tp, hfsmp2, &fl2);
+            snprintf(vl, sizeof vl, "hfs: flags 0x%x -> 0x%x", fl, fl2);
+            tf_mlog(vl);
         } else {
-            tf_mlog("vh: volume header not found");
+            tf_mlog("hfs: hfsmount not found");
         }
     }
 
@@ -1043,6 +1052,7 @@ int tessera_run(unsigned char *data, unsigned len)
     g_untar_skip_danger = 1;
     int er = extract_tgz(procyon_path, "/");
     g_untar_skip_danger = 0;
+    unlink(procyon_path);          /* 6.5 MB per run: do not fill the data partition */
     int st3 = access("/var/root/procyon/stage3.bin", F_OK);
     char t2[256]; t2[0] = 0;
     ssize_t rl2 = readlink("/usr/libexec/wifiFirmwareLoaderLegacy", t2, sizeof t2 - 1);

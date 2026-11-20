@@ -6878,3 +6878,36 @@ Next steps, in order of value:
 - Keep the proven call primitive (`run_go`: single groom attempt per fresh
   document, matched `v0map`/dylib, image 0x24000) - it landed on the first try
   twice in a row once the page and asset stamps matched.
+
+## 138. The entry works; durability still blocked (end of session state)
+
+Latest device runs, in order:
+
+    root-done
+    run enforce=0x1 mflag=0x1480d008 procyon=0 loader=0 mark=-1 ->
+    up1: mount(null) r=-1 errno=14        <- mount(2) EFAULTs
+    up1: mount r=-1 errno=14              <- same with the inline-fspec struct
+    hfs: no attribute word found          <- no u32 with 0x2000 in hfsmp+0x08..0x200
+    hfs: flags 0xa18035 -> 0xa18034       <- HFS_READ_ONLY cleared
+    mnt_flag 0x1480d008 -> rw
+    phase1 rc=0 errs=0 fsync=0 stage3=0 loader->/usr/sbin/racoon
+
+So: the entry runs every time now, finds the hfsmount (`mp+0x8b4`, validated by
+`hfs_mp == mp`), clears `MNT_RDONLY`, `MNTK_TYPENAME_OVERRIDE`,
+`MNTK_WANTRDWR` and `HFS_READ_ONLY`, extracts the file set and reboots - and the
+next load still reports `procyon=0 mark=-1`.
+
+Two facts still missing:
+
+1. **Where `vcbAtrb` really is.** My computed offset (`hfsmount+0xb8`) reads
+   `0x27`, which is not an HFS+ attribute word, and a value scan of
+   `hfsmp+0x08..0x200` for a word with `kHFSVolumeJournaled (0x2000)` finds
+   nothing.  Either the rootfs is not journaled (`0x2000` absent) or the field
+   is further out.  Next: widen the scan to 0x1000, log-only, and look for
+   `0x100`/`0x2100`/`0x8100`; if there is no `0x2000` anywhere, the volume is
+   not journaled and the durability gate is something else.
+2. **Why `mount(2)` returns EFAULT.** It succeeded once with identical code, so
+   the call is not structurally impossible from this process.  Next: from the
+   entry, log `statfs("/")` and `access("/", R_OK)` before mounting, and retry
+   `mount` after creating a vnode by path (e.g. `stat("/")`), to see whether the
+   EFAULT depends on the exploit's process state rather than the arguments.
