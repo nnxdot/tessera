@@ -19,17 +19,31 @@ _tessera_loader:
     @ so a second MAP_JIT mmap fails.  The page instead passes an address
     @ at the end of JSC's 16 MB executable pool; make that writable,
     @ copy/rebase there, then set RX/RW exactly as before.
-    ldr     r7, L_dest
-    cmp     r7, #0
+    @ L_dest is the base of JSC's executable pool.  How much of it is
+    @ actually mapped varies per process, so try the largest in-pool spot
+    @ first and walk down until mprotect accepts the whole image.
+    ldr     r6, L_dest
+    cmp     r6, #0
     beq     20f
-    ldr     r4, L_mprot
+    adr     r5, L_offs
+    ldr     r10, L_noff
+10: ldr     r4, [r5], #4
+    add     r7, r6, r4
+    ldr     r1, L_len
+    add     r1, r1, r7
+    ldr     r2, =0x80000000
+    cmp     r1, r2
+    bcs     11f                 @ would cross into kernel space
     mov     r0, r7
     ldr     r1, L_len
     mov     r2, #7
+    ldr     r4, L_mprot
     blx     r4
     cmp     r0, #0
-    blt     20f
-    b       21f
+    bge     21f
+11: subs    r10, r10, #1
+    bne     10b
+    b       20f
 20: b       8f
 21:
 
@@ -234,3 +248,10 @@ L_dest:     .word 0x11111113
 L_sz256k:   .word 0x00040000
 L_sz64k:    .word 0x00010000
 L_hsz:      .word 0x00020000
+L_offs:     .word 0x00FC0000
+            .word 0x00800000
+            .word 0x00400000
+            .word 0x00200000
+            .word 0x00100000
+            .word 0x00080000
+L_noff:     .word 6

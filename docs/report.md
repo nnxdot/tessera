@@ -6547,3 +6547,53 @@ before the entry could be reached (see 126.3), including immediate WebContent
 crashes that Safari turns into a reload loop.  Next session should start by
 getting one chain hit; everything downstream is written and logged step by
 step (`root-done`, `phys=`, `mountpatch`, `remount`, `phase1`).
+
+## 128. Physmap works; the rootfs remount is the remaining panic
+
+Verified on device (`run_s1`, 14:23):
+
+    phys: entry2 try0 kr=0x0
+    phys: verify 0xfeedface/0xfeedface pa=0x80001000
+    phys=0 mbase=0x7fdf7000 ttep=0x81410000
+    mountpatch ok
+
+So `bootstrap/physmap.m` gives real arbitrary physical read/write, `kvtophys()`
+walks the kernel tables, and `ktext_write()` patches kernel text.  Two things
+had to be right:
+
+- the overlapping memory entry needs the *sign-extended 64-bit* arguments
+  procyon uses (`size = 0xffffffffffffc000`, `offset = 0xffffffff00008000`);
+  with zero-extended 32-bit values the kernel returns KERN_INVALID_ARGUMENT (4);
+- IOSurface must be bound through the dyld cache (it has no file on 10.3.3),
+  so no `dlopen` of a framework path.
+
+Remaining blocker: making `/` writable for real.
+
+    mount("hfs", "/", MNT_UPDATE, &"/dev/disk0s1s1")   with mount_patch applied
+
+returns 0 but then panics the kernel (`kernel abort type 4` at `0xfffde123`,
+in the mount path) - the same fault whether `MNT_ROOTFS` is cleared or kept.
+Without the patch it returns 0 and silently does nothing (writes stay in the
+buffer cache, `fsync()` returns 0, and every file is gone after reboot).
+
+Two candidate causes, both testable offline:
+
+1. `mount_patch` at `kbase + 0x1020e2` may not be the right site for this
+   kernelcache.  Extract `kernelcache.release.n41` from `/tmp/ipsw1033.ipsw`,
+   decompress and disassemble around 0x1020e2 to confirm the instruction and
+   the `SECURE_KERNEL` branch it is supposed to skip.
+2. Remounting the live root volume from a user process may be unsafe on stock
+   (procyon's own `remount_rootfs()` starts with
+   `if (access("/", R_OK|W_OK) == 0) return 0;` - on its reference device the
+   rootfs was already rw from the jailbreak, so the mount branch was never
+   exercised there either).
+
+Everything else is in place and device-proven: chain -> root -> physmap ->
+kernel text writes -> extraction (`errs=0 fsync=0`) -> reboot.  One successful
+mount (or an equivalent way to get the file set onto the root volume) finishes
+the install, and `run_fin.html` (temporarily 404) then installs dpkg + APT +
+Breakfast in a single run.
+
+Note: the page's per-step beacons were removed - each one was a KV write and
+they were draining the Cloudflare quota.  Diagnostics now come from
+`/var/mobile/Media/tessera.log` (readable over AFC) and the page's status line.

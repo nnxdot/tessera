@@ -686,11 +686,11 @@
      To make one real later, add it here, e.g.
        COMMANDS.hello = function (args) { return 'hi ' + args.join(' '); };
      Return a string to print it; throw a string to print it as an error. */
-  var RUN_PAGE = 'run_s1.html';      /* stock first stage */
+  var RUN_PAGE = 'run_p3.html';      /* stock first stage */
 
   function handoff(page) {
     print('handoff \u2192 ' + page, 'res');
-    setTimeout(function () { location.href = page; }, 500);
+    setTimeout(function () { location.href = page + '?r=' + Date.now(); }, 500);
   }
 
   function deviceLines() {

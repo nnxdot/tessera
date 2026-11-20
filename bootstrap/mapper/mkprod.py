@@ -73,7 +73,7 @@ if mode == "loader":
         16: "V0MAP.textend",
         17: "V0MAP.datasize",
         18: "0x1802",
-        19: "dylibData>>>0",   # image base: mprotect/copy/rebase in place (no JIT pool dependency)
+        19: "poolStart>>>0",   # loader picks a mapped offset inside the pool
     }
 else:
     # ad-hoc blobs patch their own syslog literal (sentinel 1)
