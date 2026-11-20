@@ -8,3 +8,4 @@ dsc/
 bootstrap/.token
 bootstrap/debs/
 bootstrap/worker/node_modules/
+.taste-skill/

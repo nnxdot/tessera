@@ -1,13 +1,77 @@
-// Private bootstrap host. Everything lives under /b/<TESSERA_TOKEN>/.
+// Private bootstrap host with a public landing page and token-gated console.
+// KV values are files: file:<name> and deb:<name>. TESSERA_TOKEN gates /b/*.
+
+const PUBLIC_ASSETS = {
+  'style.css': true,
+  'app.js': true,
+  'logo.svg': true
+};
+
+function notFound() {
+  return new Response('Not found\n', {
+    status: 404,
+    headers: { 'x-robots-tag': 'noindex' }
+  });
+}
+
+function contentType(name) {
+  if (name.endsWith('.deb')) return 'application/vnd.debian.binary-package';
+  if (name.endsWith('.css')) return 'text/css; charset=utf-8';
+  if (name.endsWith('.js')) return 'application/javascript; charset=utf-8';
+  if (name.endsWith('.svg')) return 'image/svg+xml; charset=utf-8';
+  if (name.endsWith('.json')) return 'application/json';
+  return 'text/html; charset=utf-8';
+}
+
+async function serveFile(req, env, name, key, cacheControl) {
+  if (!/^[A-Za-z0-9._-]+$/.test(name)) return notFound();
+
+  const val = await env.TESSERA.get(key, 'arrayBuffer');
+  if (!val) return notFound();
+
+  const headers = {
+    'content-type': contentType(name),
+    'cache-control': cacheControl || (name.endsWith('.deb') ? 'private, max-age=3600' : 'no-store'),
+    'x-robots-tag': 'noindex',
+    'x-content-type-options': 'nosniff'
+  };
+
+  if (req.method === 'HEAD') {
+    headers['content-length'] = String(val.byteLength);
+    return new Response(null, { headers });
+  }
+  return new Response(val, { headers });
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     const parts = url.pathname.split('/').filter(Boolean);
+    const isRead = req.method === 'GET' || req.method === 'HEAD';
+
+    // Public entry point. Only the three UI assets are public; never expose
+    // arbitrary file: keys here, because run.html and the chain share the KV.
+    if (isRead && url.pathname === '/') {
+      return serveFile(req, env, 'landing.html', 'file:landing.html', 'no-store');
+    }
+    if (isRead && parts.length === 2 && parts[0] === 'assets' && PUBLIC_ASSETS[parts[1]]) {
+      return serveFile(req, env, parts[1], 'file:' + parts[1], 'public, max-age=3600');
+    }
+    // Relative assets, so / and /b/<token>/ both work (and local previews do too).
+    if (isRead && parts.length === 1 && PUBLIC_ASSETS[parts[0]]) {
+      return serveFile(req, env, parts[0], 'file:' + parts[0], 'public, max-age=3600');
+    }
+
     const token = env.TESSERA_TOKEN;
     if (!token || parts.length < 2 || parts[0] !== 'b' || parts[1] !== token) {
-      return new Response('Not found\n', { status: 404, headers: { 'x-robots-tag': 'noindex' } });
+      return notFound();
     }
     const rest = parts.slice(2);
+
+    // The console is available only at the canonical trailing-slash path.
+    if (isRead && rest.length === 0 && url.pathname === '/b/' + token + '/') {
+      return serveFile(req, env, 'index.html', 'file:index.html', 'no-store');
+    }
 
     if (req.method === 'POST' && rest[0] === 'beacon' && rest[1]) {
       const body = (await req.text()).slice(0, 32).trim() || 'ok';
@@ -20,25 +84,12 @@ export default {
         headers: { 'content-type': 'text/plain', 'cache-control': 'no-store', 'x-robots-tag': 'noindex' }
       });
     }
-    if (req.method === 'GET' && rest.length === 1) {
+    if (isRead && rest.length === 1) {
       const name = rest[0];
-      if (!/^[A-Za-z0-9._-]+$/.test(name)) return new Response('Not found\n', { status: 404 });
+      if (!/^[A-Za-z0-9._-]+$/.test(name)) return notFound();
       const key = name.endsWith('.deb') ? 'deb:' + name : 'file:' + name;
-      const val = await env.TESSERA.get(key, 'arrayBuffer');
-      if (!val) return new Response('Not found\n', { status: 404, headers: { 'x-robots-tag': 'noindex' } });
-      const type = name.endsWith('.deb') ? 'application/vnd.debian.binary-package'
-                 : name.endsWith('.js') ? 'application/javascript; charset=utf-8'
-                 : name.endsWith('.json') ? 'application/json'
-                 : 'text/html; charset=utf-8';
-      return new Response(val, {
-        headers: {
-          'content-type': type,
-          'cache-control': name.endsWith('.deb') ? 'private, max-age=3600' : 'no-store',
-          'x-robots-tag': 'noindex',
-          'x-content-type-options': 'nosniff',
-        }
-      });
+      return serveFile(req, env, name, key);
     }
-    return new Response('Not found\n', { status: 404, headers: { 'x-robots-tag': 'noindex' } });
+    return notFound();
   }
 };

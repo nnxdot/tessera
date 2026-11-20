@@ -5817,3 +5817,27 @@ stage0 (only if dpkg absent) -> dpkg installs APT + Breakfast + procyon.
 Remaining scope limits: offsets are iPhone5,1/10.3.3 only, and there is no
 stock iPhone 5 here to test the first boot; the forced extraction on this
 device is the closest validation.
+
+## 110. Tessera console site
+
+A static, mobile-first console at `https://tessera.nnx.fyi/` (gate) and
+`https://tessera.nnx.fyi/b/<token>/` (console). It is an app screen, not a
+marketing page: at 320x568 the terminal, jailbreak key, four options, plan and
+recovery fit without scrolling.
+
+- Gate: 32-hex access key, validated and stored in sessionStorage, redirects to
+  the token path. No token in source.
+- Console: boot readout, a real terminal prompt with
+  `help/status/plan/run/clear/retry`, a hold-to-confirm jailbreak key that hands
+  off to `run.html`, options (scanlines, sound, verbose, plan-only), an install
+  plan sheet, and retry/copy-recovery.
+- Desktop adds a real install/payload/notes/device readout in the terminal and
+  a chain + verified-run column (tfp0 0x304207, kbase 0x9de01000, dpkg 0,
+  apt7/breakfast/kr=0).
+- Works on iOS 10 Safari: ES5-safe JS, flex layout, no external fonts/images,
+  reduced-motion fallbacks; sound is opt-in and only after a gesture.
+- Worker serves `/`, `/style.css|app.js|logo.svg`, and the token-gated console
+  and assets; wrong tokens 404.
+
+Verified live: `/`, assets, console, console assets, and `run.html` all 200;
+a wrong token 404; 320x568 and 1440x900 have no overflow or console errors.

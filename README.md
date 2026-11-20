@@ -65,6 +65,15 @@ artifacts/v0rtex.dylib         built armv7 iOS 10.3.3 dylib (this device)
 ```
 
 
+## Console
+
+The private front-end lives in `site/` and is served from
+`https://tessera.nnx.fyi/` (access-key gate) and
+`https://tessera.nnx.fyi/b/<token>/` (console). It is a single-screen field
+console built for 320x568: terminal, hold-to-confirm jailbreak key, options,
+install plan and recovery. The Worker routes and KV keys are documented in
+`site/README.md`; `bootstrap/worker/deploy-worker.sh` deploys it.
+
 ## Bootstrap and Cydia-free install
 
 `bootstrap/` contains the post-exploit installer. After v0rtex, the

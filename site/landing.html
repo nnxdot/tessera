@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tessera — private console</title>
+<meta name="description" content="A private jailbreak console for one iPhone 5 on iOS 10.3.3.">
+<meta name="theme-color" content="#0b0d0c">
+<meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="gate-page" data-page="gate">
+
+<main class="gate">
+  <div class="gate-head">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+      <g fill="currentColor">
+        <rect x="1" y="1" width="8" height="8"/>
+        <rect x="12" y="1" width="8" height="8"/>
+        <rect x="23" y="1" width="8" height="8" opacity=".26"/>
+        <rect x="1" y="12" width="8" height="8"/>
+        <rect x="23" y="12" width="8" height="8"/>
+        <rect x="1" y="23" width="8" height="8"/>
+        <rect x="12" y="23" width="8" height="8"/>
+        <rect x="23" y="23" width="8" height="8" opacity=".26"/>
+      </g>
+      <rect x="12" y="12" width="8" height="8" fill="#ffb35c"/>
+    </svg>
+    <span class="wordmark">Tessera</span>
+  </div>
+
+  <h1>A private jailbreak console.</h1>
+  <p class="gate-sub">For one iPhone 5 on iOS 10.3.3. Enter the access key issued for this build.</p>
+
+  <form class="gate-form" id="gate-form" novalidate>
+    <label for="key">Access key</label>
+    <div class="keyline">
+      <span class="key-prompt" aria-hidden="true">&rsaquo;</span>
+      <input id="key" name="key" type="text" inputmode="text" autocomplete="off"
+             autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="32"
+             placeholder="32 hex characters" aria-describedby="gate-error">
+    </div>
+    <button class="enter" type="submit">Enter console <span aria-hidden="true">&rarr;</span></button>
+    <p class="gate-error" id="gate-error" role="alert"></p>
+  </form>
+
+  <div class="gate-meta">
+    <span>private build</span>
+    <span>armv7</span>
+    <span>no telemetry</span>
+  </div>
+</main>
+
+<noscript><p class="noscript">This console needs JavaScript.</p></noscript>
+<script src="app.js"></script>
+</body>
+</html>

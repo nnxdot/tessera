@@ -1,6 +1,6 @@
 {
   "name": "tessera-bootstrap",
-  "main": "src/index.js",
+  "main": "index.js",
   "compatibility_date": "2025-09-01",
   "kv_namespaces": [{ "binding": "TESSERA", "id": "3dd08a1dff5a4d0685ffefd34e868121" }],
   "routes": [{ "pattern": "tessera.nnx.fyi", "custom_domain": true }],
