@@ -13,7 +13,10 @@ v0rtex ever runs. The mapper removes `dlopen` from the chain entirely.
    `symbol + slide`. The bind/rebase lists come from
    `llvm-objdump --macho --bind/--rebase`, resolved offline against the armv7s
    dyld shared cache (`mapgen.py`).
-3. It copies the image-relative rebase offsets just past the image.
+3. It copies the image-relative rebase offsets past the image
+   (`align(size, 0x1000)`; see `V0MAP.tab`).  Do not put them at `0x10000`:
+   that is `__DATA` now and the loader would rebase the table over the real
+   pointers.
 4. The proven JSC code-exec chain writes a small ARM loader into the JIT code
    page and jumps to it. The loader:
    - `mmap`s a fresh RW image (plain `MAP_PRIVATE|MAP_ANON`; `MAP_JIT` is
@@ -21,7 +24,9 @@ v0rtex ever runs. The mapper removes `dlopen` from the chain entirely.
    - copies the image, adds the load base to every rebase slot,
    - `mprotect`s `__TEXT` RX and `__DATA` RW,
    - flushes with `sys_cache_control(2, base, len)`,
-   - `mmap`s a 128 KB stack (v0rtex and the installer need real stack),
+   - `mmap`s a 1 MB stack (256 KB and 64 KB are tried next, then
+     `malloc(0x20000)`), and sets `sp` before logging because `syslog` does
+     not preserve `r9`,
    - calls `base + entry` with the payload buffer.
 5. No `dlopen`, no file-backed code, no AMFI validation of our image.
 

@@ -39,7 +39,7 @@ fix = anchor + """
       u32w(bb[0], (bb[1] + slide) >>> 0);
     }
     for (var ri = 0; ri < V0MAP.rebases.length; ri++) {
-      u32w(0x10000 + ri * 4, V0MAP.rebases[ri]);
+      u32w(V0MAP.tab + ri * 4, V0MAP.rebases[ri]);
     }
     mark('RELOC binds=' + V0MAP.binds.length + ' rebases=' + V0MAP.rebases.length);
 """
@@ -66,7 +66,10 @@ if mode == "loader":
         10: "payload.length",
         11: "V0MAP.rebases.length",
         12: "(V0MAP.extra.error+slide)>>>0",
-        13: "0x100000",
+        14: "(dylibData + V0MAP.tab)>>>0",
+        15: "(V0MAP.extra.malloc+slide)>>>0",
+        16: "V0MAP.textend",
+        17: "V0MAP.datasize",
     }
 else:
     # ad-hoc blobs patch their own syslog literal (sentinel 1)

@@ -1,7 +1,19 @@
-.syntax unified
-.arm
-.text
-.globl _tessera_loader
+ .syntax unified
+ .arm
+ .text
+
+ @ Position-independent string literal next to its use.  The blob is raw
+ @ .text copied into the JIT page, so long-range adr/literal-address relocs
+ @ are not available; keep every string within adr range.
+ .macro ADRSTR reg, str
+    adr     \reg, Ls\@
+    b       1f
+Ls\@:       .asciz "\str"
+    .align 2
+1:
+ .endm
+
+ .globl _tessera_loader
 _tessera_loader:
     @ mmap(NULL, len, RW, MAP_PRIVATE|MAP_ANON, -1, 0)
     ldr     r4, L_mmap
@@ -27,9 +39,10 @@ _tessera_loader:
     subs    r9, r9, #1
     bne     1b
 
-    @ rebases: table at src + 0x10000
-    ldr     r8, L_src
-    add     r8, r8, #0x10000
+    @ rebases: table lives outside the copied image (page supplies its
+    @ address; the old hard-coded src+0x10000 aliased __DATA and corrupted
+    @ every CFString in the first 0x254 bytes).
+    ldr     r8, L_tab
     ldr     r9, L_nreb
 2:  ldr     r10, [r8], #4
     ldr     r11, [r7, r10]
@@ -38,23 +51,24 @@ _tessera_loader:
     subs    r9, r9, #1
     bne     2b
 
-    @ __TEXT RX, __DATA RW
+    @ __TEXT RX, __DATA RW (sizes come from the real segments)
     ldr     r4, L_mprot
     mov     r0, r7
-    mov     r1, #0xc000
+    ldr     r1, L_textend
     mov     r2, #5
     blx     r4
     mov     r8, r0
     ldr     r4, L_mprot
-    add     r0, r7, #0xc000
-    mov     r1, #0x4000
+    ldr     r0, L_textend
+    add     r0, r0, r7
+    ldr     r1, L_datasize
     mov     r2, #3
     blx     r4
     add     r8, r8, r0
 
     @ syslog(3, "T%x %x", base, mprotect_rc)
     mov     r0, #3
-    adr     r1, L_fmt
+    ADRSTR  r1, "T%x %x"
     mov     r2, r7
     mov     r3, r8
     ldr     r4, L_syslog
@@ -67,33 +81,110 @@ _tessera_loader:
     ldr     r2, L_len
     blx     r4
 
-    @ fresh stack: mmap(NULL, stksz, RW, flags, -1, 0)
-    ldr     r4, L_mmap
+    @ fresh stack, required: 1 MB, then 256 KB, then 64 KB.
     mov     r0, #0
-    ldr     r1, L_stksz
+    ldr     r1, L_sz1m
     mov     r2, #3
     ldr     r3, L_flags
     mvn     r5, #0
     mov     r6, #0
     push    {r5, r6}
+    ldr     r4, L_mmap
     blx     r4
     add     sp, sp, #8
-    cmp     r0, #0
-    blt     6f
     mov     r8, r0
+    cmp     r8, #0
+    bge     3f
+
     mov     r0, #3
-    adr     r1, L_fmt
+    ADRSTR  r1, "S%x %x"
+    ldr     r2, L_sz1m
+    mov     r3, r8
+    ldr     r4, L_syslog
+    blx     r4
+
+    mov     r0, #0
+    ldr     r1, L_sz256k
+    mov     r2, #3
+    ldr     r3, L_flags
+    mvn     r5, #0
+    mov     r6, #0
+    push    {r5, r6}
+    ldr     r4, L_mmap
+    blx     r4
+    add     sp, sp, #8
+    mov     r8, r0
+    cmp     r8, #0
+    bge     4f
+
+    mov     r0, #3
+    ADRSTR  r1, "S%x %x"
+    ldr     r2, L_sz256k
+    mov     r3, r8
+    ldr     r4, L_syslog
+    blx     r4
+
+    mov     r0, #0
+    ldr     r1, L_sz64k
+    mov     r2, #3
+    ldr     r3, L_flags
+    mvn     r5, #0
+    mov     r6, #0
+    push    {r5, r6}
+    ldr     r4, L_mmap
+    blx     r4
+    add     sp, sp, #8
+    mov     r8, r0
+    cmp     r8, #0
+    bge     5f
+
+    mov     r0, #3
+    ADRSTR  r1, "S%x %x"
+    ldr     r2, L_sz64k
+    mov     r3, r8
+    ldr     r4, L_syslog
+    blx     r4
+
+    @ every mmap failed: malloc a heap-backed stack instead
+    ldr     r0, L_hsz
+    ldr     r4, L_malloc
+    blx     r4
+    mov     r8, r0
+    cmp     r8, #0
+    beq     9f
+    mov     r0, #3
+    ADRSTR  r1, "M%x %x"
+    mov     r2, r8
+    ldr     r3, L_hsz
+    ldr     r4, L_syslog
+    blx     r4
+    ldr     r9, L_hsz
+    b       6f
+9:  mov     r0, #3
+    ADRSTR  r1, "X"
+    ldr     r4, L_syslog
+    blx     r4
+    b       7f
+
+3:  ldr     r9, L_sz1m
+    b       6f
+4:  ldr     r9, L_sz256k
+    b       6f
+5:  ldr     r9, L_sz64k
+
+    @ r8 = stack base, r9 = stack size.  Switch before logging: syslog
+    @ does not preserve r9 on this platform, and a wrong sp must never be
+    @ handed to the entry (it faults on the first push).
+6:  mov     sp, r8
+    add     sp, sp, r9
+    mov     r11, #0
+    mov     r0, #3
+    ADRSTR  r1, "T%x %x"
     mov     r2, r7
     mov     r3, r8
     ldr     r4, L_syslog
     blx     r4
-    mov     r0, r8
-    mov     sp, r0
-    ldr     r1, L_stksz
-    add     sp, sp, r1
-    mov     r11, #0
-
-6:  ldr     r4, L_entry
+    ldr     r4, L_entry
     add     r4, r4, r7
     ldr     r0, L_payload
     ldr     r1, L_plen
@@ -105,26 +196,30 @@ _tessera_loader:
     blx     r4
     ldr     r3, [r0]
     mov     r0, #3
-    adr     r1, L_fmt2
+    ADRSTR  r1, "F%x %x"
     mov     r2, r7
     ldr     r4, L_syslog
     blx     r4
     b       7b
 
     .align 2
-L_mmap:    .word 0x11111101
-L_mprot:   .word 0x11111102
-L_sysc:    .word 0x11111103
-L_syslog:  .word 0x11111104
-L_src:     .word 0x11111105
-L_len:     .word 0x11111106
-L_flags:   .word 0x11111107
-L_entry:   .word 0x11111108
-L_payload: .word 0x11111109
-L_plen:    .word 0x1111110a
-L_nreb:    .word 0x1111110b
-L_err:     .word 0x1111110c
-L_stksz:   .word 0x1111110d
-
-L_fmt:     .asciz "T%x %x"
-L_fmt2:    .asciz "F%x %x"
+L_mmap:     .word 0x11111101
+L_mprot:    .word 0x11111102
+L_sysc:     .word 0x11111103
+L_syslog:   .word 0x11111104
+L_src:      .word 0x11111105
+L_len:      .word 0x11111106
+L_flags:    .word 0x11111107
+L_entry:    .word 0x11111108
+L_payload:  .word 0x11111109
+L_plen:     .word 0x1111110a
+L_nreb:     .word 0x1111110b
+L_err:      .word 0x1111110c
+L_sz1m:     .word 0x00100000
+L_tab:      .word 0x1111110e
+L_malloc:   .word 0x1111110f
+L_textend:  .word 0x11111110
+L_datasize: .word 0x11111111
+L_sz256k:   .word 0x00040000
+L_sz64k:    .word 0x00010000
+L_hsz:      .word 0x00020000

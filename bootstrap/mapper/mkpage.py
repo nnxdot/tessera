@@ -40,7 +40,7 @@ fix = anchor + """
       u32w(bb[0], (bb[1] + slide) >>> 0);
     }
     for (var ri = 0; ri < V0MAP.rebases.length; ri++) {
-      u32w(0x10000 + ri * 4, V0MAP.rebases[ri]);
+      u32w(V0MAP.tab + ri * 4, V0MAP.rebases[ri]);
     }
     mark('RELOC binds=' + V0MAP.binds.length + ' rebases=' + V0MAP.rebases.length);
 """
@@ -67,7 +67,10 @@ if mode == "loader":
         10: "payload.length",
         11: "V0MAP.rebases.length",
         12: "(V0MAP.extra.error+slide)>>>0",
-        13: "0x20000",
+        14: "(dylibData + V0MAP.tab)>>>0",
+        15: "(V0MAP.extra.malloc+slide)>>>0",
+        16: "V0MAP.textend",
+        17: "V0MAP.datasize",
     }
 else:
     # ad-hoc blobs patch their own syslog literal (sentinel 1)
@@ -84,6 +87,9 @@ src = src[:i] + blob_js + src[j:]
 
 src = src.replace("probe[C+k+3]=0x10c;", "probe[C+k+3]=%d;" % slen)
 src = src.replace("probe[C+k+2]=0x10c;", "probe[C+k+2]=%d;" % slen)
+
+stamp = int(__import__("os").path.getmtime("/tmp/maptest/v0rtex.dylib"))
+src = src.replace("var dylibName='v0rtex.dylib';", "var dylibName='v0rtex.dylib?v=" + str(stamp) + "';")
 
 open(out_file, "w").write(src)
 print("wrote %s; blob %d bytes, patch %s" % (out_file, slen, patch))

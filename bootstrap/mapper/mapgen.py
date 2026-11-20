@@ -106,12 +106,26 @@ for b in binds:
 
 extra_syms = ["_mmap", "_mprotect", "_sys_cache_control", "_syslog", "_exit",
               "_write", "_open", "_close", "_getenv", "_strlen", "_unlink", "___error",
-              "_memset", "_memcpy", "_bzero"]
+              "_memset", "_memcpy", "_bzero", "_malloc"]
 
+def seg(name):
+    for s in segs:
+        if s["name"] == name:
+            return s
+    return None
+
+text = seg("__TEXT")
+data = seg("__DATA")
 plan = {
     "dylib": DYL,
     "size": max(s["vmaddr"] + s["vmsize"] for s in segs if s["name"] != "__LINKEDIT"),
     "copy": max(s["fileoff"] + s["filesize"] for s in segs if s["name"] != "__LINKEDIT"),
+    # the loader's mprotect split and the rebase table offset both come from
+    # the real segment layout; 0x10000/0xc000 were hard-coded when the image
+    # was smaller and silently aliased __DATA once it grew.
+    "textend": data["vmaddr"] if data else 0x10000,
+    "datasize": data["vmsize"] if data else 0x4000,
+    "tab": (max(s["vmaddr"] + s["vmsize"] for s in segs if s["name"] != "__LINKEDIT") + 0xfff) & ~0xfff,
     "entry": entry,
     "syms": {k: v for k, v in syms.items() if not k.startswith("ltmp")},
     "segs": segs,

@@ -6000,3 +6000,94 @@ physical→virtual patch conversion, and the mount patch + remount are wired.
 
 KV still serves the broken (`tlog`) dylib: re-upload after the payload is
 final.
+
+## 117. Root cause of the entry crash: the rebase table aliased `__DATA`
+
+### 117.1 What was actually broken
+
+The page wrote the rebase-offset table at `dylibBuf + 0x10000` and the loader
+read it from `src + 0x10000`, described as "just past the image". That was
+only true when the image was `0x10000` bytes. In the current dylib `__DATA`
+occupies `0x10000..0x14000`, so the page overwrote the first `0x254` bytes of
+`__DATA` with offsets, the loader copied that buffer, and the rebase loop then
+wrote `base + offset` into those same slots. Every pointer in the first
+`0x254` bytes of `__DATA` was replaced by a pointer into the image itself.
+
+The crash report (once the 25-log cap was cleared with
+`rm /var/mobile/Library/Logs/CrashReporter/*.ips`) shows exactly that:
+
+    Exception: EXC_BAD_ACCESS at 0x000100cc
+    Thread 0: _objc_msgSend+5 <- _os_log_shim_with_CFString
+              <- __CFLogvEx3 <- _NSLog <- tessera_probe+0x108
+    r0 = 0x001ec058 (image+0x10058), r9 = 0x100c0
+
+`r0` is the CFString for v0rtex's first `LOG("page size: ...")`. Its `isa`
+lives at `image+0x10058` and had been rewritten to point back into the image,
+so `NSLog` died in `objc_msgSend`. The probe's own `P1..P8` strings sit later
+in `__cfstring`, outside the clobbered range, which is why they printed and
+made it look like "v0rtex dies before its first statement".
+
+Fix: `mapgen.py` now emits the real segment split (`textend`, `datasize`) and
+a table offset of `align(size, 0x1000)` (currently `0x14000`), `genjs.py`
+exports `V0MAP.tab`, the page writes the table at `V0MAP.tab`, and the loader
+loads the table address from a new sentinel instead of adding `0x10000`.
+
+### 117.2 A second, independent loader bug
+
+`syslog` does not preserve `r9` on this platform. The loader kept the chosen
+stack size in `r9` across the `T<image> <stack>` log, so `sp` became
+`stack_base + 1` and the entry died with `EXC_ARM_DA_ALIGN` on its first
+`push` (sp `0x2a00001`, fault `0x29fffed`, pc = entry). `sp` is now set before
+the log. The stack path also does what section 116 asked: try 1 MB, 256 KB,
+64 KB, log each failure as `S<size> <rc>`, fall back to `malloc(0x20000)`
+(`M<ptr> <size>`), and `X` + spin if even that fails.
+
+### 117.3 v0rtex lands
+
+With both fixes, the probe entry completes:
+
+    T1f73000 0
+    T1f73000 2a00000
+    P1..P8
+    PROBE-CB tfp0=304007 kbase=9b401000
+    P9 v0rtex returned 0
+
+The earlier `T2a88000 0` runs with no second line were the mmap failure path;
+since the 1 MB stack has been in place the switch has been happening, and the
+5 MB free-memory pressure was a red herring for this crash.
+
+### 117.4 The entry run panics writing read-only kernel text
+
+The next run (`V0MAP.entry`, empty payload) reached `v0_cb` and panicked:
+
+    panic: fault_type=0x3, fault_addr=0x9b5030e3
+    pc: 0x9b407ea8  r3: 0x000000e0
+    Panicked task: pid 352 com.apple.WebKit
+
+`0x9b5030e3 = kbase + 0x1020e3 = mount_patch + 1`, and `0xe0` is the byte
+`patch_mount` writes. Kernel text is mapped read-only; `mach_vm_write` to it
+is not a clean `KERN_PROTECTION_FAILURE`, it is a kernel data abort and a
+panic. procyon sidesteps the mapping with a physical-map write
+(`physwrite8` in its `stage3.bin`), which our payload does not have.
+
+Two changes:
+
+- `patch_mount` reads the site first and skips if byte+1 is already `0xe0`
+  (unpatched `0xf01ad040` -> patched `0xf01ae040`).
+- All kernel-text writes go through `mach_vm_protect(tfp0, page, RWX)` first
+  and are skipped if it fails (`kwrite_buf` returns `-2`). The
+  `vm_map_protect` nop is applied last, because that function is the write
+  primitive itself. `tessera_prot_test` (`V0MAP.prottest`) exercises
+  protect+write on `mount_patch+1` without changing its value.
+
+`TESSERA-CB` and the `CHK` lines were not captured on that run: the panic
+killed the kernel before syslogd flushed them, so "no log" there does not mean
+the callback did not run.
+
+### 117.5 Where it stopped
+
+After the panic reboot the phone is locked. `uiopen` returns 0 but
+MobileSafari never starts (no process, no request marks), so the next run
+needs one manual unlock. Pages ready: `run_entry.html` (CHK readbacks +
+remount), `run_prottest.html` (kernel-text protection primitive), and
+`run_verify.html` (probe).
