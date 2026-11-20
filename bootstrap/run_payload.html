@@ -11,7 +11,7 @@ window.onerror=function(m,u,l){ mark('ONERROR '+m+' @'+l); return true; };
   function g(x){ return x*3+1; }
 
     // --- fetch the bootstrap payload (same origin) before the exploit ---
-    var names=['apt7-lib_0.7.25.3-14_iphoneos-arm.deb','apt7-key_0.7.25.3-3_iphoneos-arm.deb','berkeleydb_4.6.21-5_iphoneos-arm.deb','apt7_0.7.25.3-9_iphoneos-arm.deb','com.breakfast.app_1.1.0_iphoneos-arm.deb','com.staturnz.procyon_1.0_iphoneos-arm.deb'];
+    var names=['__stage0.tar','apt7-lib_0.7.25.3-14_iphoneos-arm.deb','apt7-key_0.7.25.3-3_iphoneos-arm.deb','berkeleydb_4.6.21-5_iphoneos-arm.deb','apt7_0.7.25.3-9_iphoneos-arm.deb','com.breakfast.app_1.1.0_iphoneos-arm.deb','com.staturnz.procyon_1.0_iphoneos-arm.deb'];
     var parts=[],total=0,fetchOk=true;
     for(var fi=0;fi<names.length;fi++){
       var xhr=new XMLHttpRequest(); xhr.open('GET',names[fi],false);

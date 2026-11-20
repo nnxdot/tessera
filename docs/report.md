@@ -5783,3 +5783,37 @@ follows the device across reboots.
 
 Still not covered: a stock-device stage0 (dpkg/bash/base tools) and offset
 tables for other devices. Those need a stock iPhone 5 and additional hardware.
+
+## 109. Stage0: dpkg + base tools, and the standalone pipeline
+
+The payload now carries `__stage0.tar` (11.5 MB, ustar): dpkg 1.18.10-12,
+bash 4.0.44-16, bzip2, coreutils-bin, diffutils, findutils, gzip, lzma,
+ncurses, tar, readline, grep, sed, plus a filtered `/var/lib/dpkg/status`
+(firmware 10.3.3 included). The extractor is `bootstrap/untar.c` (ustar, no
+zlib; `-marm` is required or the Thumb entry point SIGILLs on this SDK).
+
+After v0rtex, the payload writes the stage0 image and extracts it to `/` only
+when `/usr/bin/dpkg` is missing (or `/var/tmp/tessera/force-stage0` exists).
+Existing `/var/lib/dpkg/status` is never overwritten. Then `dpkg -i` installs
+APT, Breakfast and the procyon untether package; procyon is skipped when
+`/var/root/procyon/stage3.bin` already exists, because its postinst runs
+`procyon install` and an interrupted run leaves the package half-configured.
+
+Forced stage0 run on the device (over identical base files):
+
+    TESSERA-STAGE0 file n=11510784 r=0
+    TESSERA-SKIP procyon (untether already staged)
+    TESSERA-STAGE0 extract start
+    TESSERA-STAGE0 extract rc=0 dpkg=0
+    TESSERA-DPKG attempt 1 status=0
+    TESSERA-DONE dpkg=0 apt=0 breakfast=0
+    V0RTEX-DONE kr=0
+
+The extractor was also validated into a temporary root: 432/432 files, and
+`/var/tmp/stage0test/usr/bin/dpkg --version` runs.
+
+The pipeline is now: page -> self-delivered dylib -> v0rtex root/unsandboxed ->
+stage0 (only if dpkg absent) -> dpkg installs APT + Breakfast + procyon.
+Remaining scope limits: offsets are iPhone5,1/10.3.3 only, and there is no
+stock iPhone 5 here to test the first boot; the forced extraction on this
+device is the closest validation.

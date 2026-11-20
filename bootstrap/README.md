@@ -51,13 +51,20 @@ sshd moving between **2222** and **22** across reboots, waits out panics, and
 refuses to poke a locked phone. The page cannot retry v0rtex itself because the
 native call blocks WebContent; downloads and `dpkg` have their own retries.
 
+## Stage0 (stock device)
+
+`stage0/build-stage0.sh` builds an 11.5 MB ustar image with dpkg, bash and the
+base tools plus a filtered dpkg status DB. After v0rtex the payload extracts it
+to `/` only if `/usr/bin/dpkg` is missing (or a force marker exists), then runs
+`dpkg -i` for APT/Breakfast/procyon. Verified on the device by forcing the
+extraction over identical files: `TESSERA-STAGE0 extract rc=0`,
+`TESSERA-DPKG status=0`, `TESSERA-DONE`.
+
 ## What is still outside this
 
-- A **stock-device stage0** (installing dpkg/bash/base tools from nothing) is
-  not included. The payload uses `/usr/bin/dpkg`, which on this phone came from
-  the procyon/h3lix bootstrap. A stock bootstrap image (dpkg + bash + deps)
-  and a tar/deb extractor are the next project; it cannot be verified here
-  without a stock iPhone 5.
+- The stage0 is included and extraction is verified, but the first boot on a
+  **stock** iPhone 5 has not been tested (no stock unit here). Offsets are
+  iPhone5,1 / 10.3.3.
 - Offsets are iPhone5,1 / 10.3.3. The container path is now dynamic, but other
   SoCs/iOS builds need their own offset tables.
 - v0rtex is nondeterministic; panics reboot into the existing untether.

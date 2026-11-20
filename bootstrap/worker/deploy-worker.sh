@@ -20,4 +20,5 @@ done
 npx wrangler kv key put "file:run.html" --path "$DIR/../run_payload.html" --namespace-id "$NS" --remote
 npx wrangler kv key put "file:cve7117.js" --path "$DIR/../cve7117.js" --namespace-id "$NS" --remote 2>/dev/null || true
 [ -f "$DIR/../v0rtex.dylib" ] && npx wrangler kv key put "file:v0rtex.dylib" --path "$DIR/../v0rtex.dylib" --namespace-id "$NS" --remote
+[ -f "$DIR/../stage0/stage0.tar" ] && npx wrangler kv key put "file:__stage0.tar" --path "$DIR/../stage0/stage0.tar" --namespace-id "$NS" --remote
 echo "deployed: https://tessera.nnx.fyi/b/$TOKEN/run.html"

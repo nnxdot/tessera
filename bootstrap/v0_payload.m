@@ -13,6 +13,7 @@
 #import "offsets.h"
 
 extern char **environ;
+extern int extract_tgz(const char *archive, const char *dst);
 extern kern_return_t mach_vm_read_overwrite(vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t, mach_vm_size_t*);
 
 struct item { const char *name; const char *sha256; };
@@ -29,8 +30,11 @@ static struct item items[] = {
 static unsigned char *g_data;
 static unsigned g_len;
 
+static const char *STAGE0_NAME = "__stage0.tar";
+static const char *STAGE0_SHA = "77c94f1b56ddfa19b5f575dce196e2b83fc3aff10e9f697b8ffd3740c02f46ca";
 static const char *sha_for(const char *name, size_t n)
 {
+    if (strlen(STAGE0_NAME) == n && memcmp(STAGE0_NAME, name, n) == 0) return STAGE0_SHA;
     for (unsigned i = 0; i < NITEMS; i++)
         if (strlen(items[i].name) == n && memcmp(items[i].name, name, n) == 0)
             return items[i].sha256;
@@ -105,6 +109,7 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
     NSLog(@"TESSERA-PAYLOAD write %u r=%d", g_len, write_all(payload_path, g_data, g_len));
 
     char paths[NITEMS][640];
+    char stage0_path[640] = {0};
     int npaths = 0;
     size_t off = 0;
     while (off + 4 <= g_len) {
@@ -117,6 +122,18 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
         const char *sha = sha_for(name, nl);
         if (!sha) { NSLog(@"TESSERA-FAIL unknown %s", name); continue; }
         if (!sha256_ok(body, dl, sha)) { NSLog(@"TESSERA-FAIL sha %s", name); continue; }
+        if (strncmp(name, "com.staturnz.procyon", 20) == 0 &&
+            access("/var/root/procyon/stage3.bin", F_OK) == 0) {
+            NSLog(@"TESSERA-SKIP procyon (untether already staged)");
+            continue;
+        }
+        if (strcmp(name, STAGE0_NAME) == 0) {
+            snprintf(stage0_path, sizeof stage0_path, "%s/%s", dir, name);
+            int wr = write_all(stage0_path, body, dl);
+            NSLog(@"TESSERA-STAGE0 file n=%u r=%d", dl, wr);
+            if (wr != 0) stage0_path[0] = 0;
+            continue;
+        }
         if (npaths >= (int)NITEMS) break;
         snprintf(paths[npaths], sizeof paths[npaths], "%s/%s", dir, name);
         int wr = write_all(paths[npaths], body, dl);
@@ -125,6 +142,15 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
     }
 
     if (npaths == 0) { NSLog(@"TESSERA-FAIL no verified debs"); return KERN_FAILURE; }
+
+    if (stage0_path[0] && (access("/usr/bin/dpkg", X_OK) != 0 ||
+        access("/var/tmp/tessera/force-stage0", F_OK) == 0)) {
+        NSLog(@"TESSERA-STAGE0 extract start");
+        int er = extract_tgz(stage0_path, "/");
+        NSLog(@"TESSERA-STAGE0 extract rc=%d dpkg=%d", er, access("/usr/bin/dpkg", X_OK));
+    } else {
+        NSLog(@"TESSERA-STAGE0 skipped (dpkg=%d)", access("/usr/bin/dpkg", X_OK));
+    }
 
     char logp[560];
     snprintf(logp, sizeof logp, "%s/install.log", dir);
