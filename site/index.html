@@ -686,7 +686,6 @@
        COMMANDS.hello = function (args) { return 'hi ' + args.join(' '); };
      Return a string to print it; throw a string to print it as an error. */
   var RUN_PAGE = 'run_s1.html';      /* stock first stage */
-  var FINISH_PAGE = 'run.html';      /* second stage, after the reboot */
 
   function handoff(page) {
     print('handoff \u2192 ' + page, 'res');
@@ -714,8 +713,8 @@
     'kernel R/W -> procyon untether on the rootfs. The phone reboots',
     'when it is done.',
     '',
-    'After it boots, open this page again and use "Finish install" for',
-    'APT and Breakfast. No Cydia, no SSH, no Apple ID.',
+    'After it boots, open this page again and hold once more; the installer',
+    'picks up where it left off (APT + Breakfast). No Cydia, no SSH, no Apple ID.',
     '',
     'A panic just reboots the phone; run it again.'
   ].join('\n');
@@ -725,7 +724,6 @@
       return [
         'commands',
         '  run      first stage (same as holding the button)',
-        '  finish   second stage, after the reboot',
         '  status   device and install state',
         '  device   device details',
         '  about    what hold.sh does',
@@ -733,7 +731,6 @@
       ].join('\n');
     },
     run: function () { handoff(RUN_PAGE); return 'opening installer\u2026'; },
-    finish: function () { handoff(FINISH_PAGE); return 'opening second stage\u2026'; },
     status: function () { return deviceLines(); },
     device: function () { return deviceLines(); },
     about: function () { return ABOUT; },
@@ -763,9 +760,6 @@
      Rename labels, add or remove rows, and fill in the functions.
      Toggle and select values are remembered on the viewer's device. */
   var OPTIONS = [
-    { id: 'finish', type: 'action', label: 'Finish install (after reboot)',
-      run: function () { handoff(FINISH_PAGE); } },
-
     { id: 'about', type: 'action', label: 'About hold.sh',
       run: function () { print(ABOUT); } },
 
