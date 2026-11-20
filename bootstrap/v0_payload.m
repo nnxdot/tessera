@@ -216,8 +216,19 @@ static int remount_rootfs_rw(void)
     struct statfs fs;
     if (statfs("/", &fs) != 0) return -errno;
     if (!(fs.f_flags & MNT_RDONLY)) return 0;
-    fs.f_flags &= ~MNT_RDONLY;
-    if (mount(fs.f_fstypename, fs.f_mntonname, MNT_UPDATE, &fs) != 0) return -errno;
+    /* hfs MNT_UPDATE takes a char ** to the device path, not a statfs.
+       Passing the statfs returns EFAULT (observed as rw=-14). */
+    const char *dev = "/dev/disk0s1s1";
+    if (mount("hfs", "/", MNT_UPDATE, &dev) != 0) {
+        int e = errno;
+        NSLog(@"RM update failed errno=%d dev=%s", e, dev);
+        return -e;
+    }
+    struct statfs after;
+    if (statfs("/", &after) == 0) {
+        NSLog(@"RM after flags=0x%x ro=%d", after.f_flags, !!(after.f_flags & MNT_RDONLY));
+        if (after.f_flags & MNT_RDONLY) return -30;   /* EROFS */
+    }
     return 0;
 }
 
