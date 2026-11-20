@@ -902,12 +902,37 @@ int tessera_run(unsigned char *data, unsigned len)
     g_data = data; g_len = len;
     uint32_t kb = 0, mp = 0;
     mach_port_t tp = tf_root(&kb, &mp);
+    tf_mlog("root-done");
     NSLog(@"TESSERA-RUN start tfp0=0x%x kbase=0x%x len=%u uid=%d", (unsigned)tp, kb, len, getuid());
     if (tp == MACH_PORT_NULL) { NSLog(@"TESSERA-RUN no tfp0"); return -1; }
 
     uint32_t enf = 0xffffffffu, mf2 = 0;
     kvread32(tp, kva_of(kb, 0x803fe20cu), &enf);
     if (mp) kvread32(tp, mp + 0x38, &mf2);
+
+    /* Real remount.  mount("/", rw) is refused by a compile-time SECURE_KERNEL
+       check that only fires while the root mount has MNT_ROOTFS set; clearing
+       that bit lets the normal HFS update path run (journal started, writes
+       actually reach the volume instead of dying in the buffer cache). */
+    uint32_t mf0 = 0;
+    if (mp) kvread32(tp, mp + 0x38, &mf0);
+    if (mp) kvwrite32(tp, mp + 0x38, mf0 & ~0x4000u);
+    char margs[64];
+    memset(margs, 0, sizeof margs);
+    tf_mlog("pre-mount");
+    errno = 0;
+    int mr = mount("hfs", "/", MNT_UPDATE, margs);
+    int merr = errno;
+    tf_mlog(mr == 0 ? "post-mount ok" : "post-mount failed");
+    uint32_t mf3 = 0;
+    if (mp) kvread32(tp, mp + 0x38, &mf3);
+    NSLog(@"TESSERA-RUN remount r=%d errno=%d mf 0x%08x -> 0x%08x", mr, merr,
+          (unsigned)mf0, (unsigned)mf3);
+    {
+        char rl2[160];
+        snprintf(rl2, sizeof rl2, "remount r=%d errno=%d mf=0x%08x", mr, merr, (unsigned)mf3);
+        tf_mlog(rl2);
+    }
 
     char tgt[256]; tgt[0] = 0;
     ssize_t rl = readlink("/usr/libexec/wifiFirmwareLoaderLegacy", tgt, sizeof tgt - 1);
@@ -946,7 +971,13 @@ int tessera_run(unsigned char *data, unsigned len)
             NSLog(@"TESSERA-RUN tar n=%u r=%d", dl, write_all(procyon_path, body, dl));
         }
     }
-    if (!procyon_path[0]) { NSLog(@"TESSERA-RUN no procyon tar"); return -4; }
+    if (!procyon_path[0]) {
+        NSLog(@"TESSERA-RUN no procyon tar");
+        tf_mlog("no payload; reboot");
+        sync(); sleep(2); reboot(0);
+        while (1) sleep(1);
+        return -4;
+    }
 
     if (have && loader_ok && enf != 0) {
         /* already staged but the boot chain did not patch: re-extract anyway,
@@ -996,9 +1027,11 @@ int tessera_exdiag(unsigned char *data, unsigned len)
 __attribute__((visibility("default")))
 int tessera_verify(void)
 {
+    tf_mlog("verify-enter");
     kptr_t kb = 0;
     mach_port_t tp = sock_port_get_tfp0(&kb);
-    if (tp == MACH_PORT_NULL) { NSLog(@"TESSERA-VERIFY no tfp0"); return 0xA0; }
+    tf_mlog("verify-tfp0");
+    if (tp == MACH_PORT_NULL) { NSLog(@"TESSERA-VERIFY no tfp0"); tf_mlog("verify-no-tfp0"); return 0xA0; }
     init_kernel_memory(tp);
     uint32_t ktask = 0, mytask = 0, myproc = 0, kproc = 0, kcred = 0;
     kvread32(tp, kva_of(kb, 0x80456030u), &ktask);

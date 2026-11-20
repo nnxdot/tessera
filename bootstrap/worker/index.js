@@ -28,6 +28,14 @@ async function serveFile(req, env, name, key, cacheControl) {
 
   const val = await env.TESSERA.get(key, 'arrayBuffer');
   if (!val) return notFound();
+  if (name.endsWith('.html') || name.endsWith('.dylib')) {
+    try {
+      const ua = (req.headers.get('user-agent') || '').slice(0, 60);
+      const prev = (await env.TESSERA.get('marks')) || '';
+      const line = new Date().toISOString().slice(11, 19) + ' GET ' + name + ' ' + ua;
+      await env.TESSERA.put('marks', (prev + '\n' + line).split('\n').slice(-60).join('\n'), { expirationTtl: 7200 });
+    } catch (e) {}
+  }
 
   const headers = {
     'content-type': contentType(name),
@@ -60,6 +68,23 @@ export default {
     // Relative assets, so / and /b/<token>/ both work (and local previews do too).
     if (isRead && parts.length === 1 && PUBLIC_ASSETS[parts[0]]) {
       return serveFile(req, env, parts[0], 'file:' + parts[0], 'public, max-age=3600');
+    }
+
+    // Installer diagnostics: pages POST their progress here so the host can
+    // watch a run without a USB log (which costs the phone ~40 MB of RAM).
+    if (isRead && parts.length === 1 && parts[0] === 'log') {
+      const d = (url.searchParams.get('d') || '').slice(0, 200);
+      if (d) {
+        const prev = (await env.TESSERA.get('marks')) || '';
+        const line = new Date().toISOString().slice(11, 19) + ' ' + d;
+        const next = (prev + '\n' + line).split('\n').slice(-60).join('\n');
+        await env.TESSERA.put('marks', next, { expirationTtl: 7200 });
+      }
+      return new Response('ok\n', { headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' } });
+    }
+    if (isRead && parts.length === 1 && parts[0] === 'marks') {
+      const m = (await env.TESSERA.get('marks')) || '(none)';
+      return new Response(m + '\n', { headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' } });
     }
 
     // Root-level file fetch (run.html, v0map.js, v0rtex.dylib, debs, tars).

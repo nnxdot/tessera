@@ -6440,3 +6440,73 @@ usable either way.  The next page run reads `proc_enforce` at
 `kbase+0x3fe20c`: `0` means the untether is live and stage 2 (dpkg /
 Breakfast) can run in the same page load, non-zero means the chain did not
 fire and is worth instrumenting again.
+
+## 126. Why the staged untether never survives a reboot
+
+The files land on every run (`errs=0 fsync=0 stage3=0`, loader symlink ->
+`/usr/sbin/racoon`), and every following run starts with `procyon=0 loader=0`:
+the rootfs half is gone after the reboot.  `/var` persists; the HFS root
+volume does not.
+
+### 126.1 The mount hack is only a VFS flag
+
+Clearing `MNT_RDONLY`/`MNTK_TYPENAME_OVERRIDE` in the live `struct mount`
+lets `open(O_CREAT)`/`write`/`fsync` succeed (errno 0), but the volume is
+still mounted read-only by HFS, so the data never reaches it.  `fsync()`
+returning 0 is not evidence of persistence - the only evidence is a reboot.
+
+### 126.2 The real remount and the compile-time check
+
+`mount("hfs","/",MNT_UPDATE,&args)` returns EPERM because `mount(2)` has
+
+    if ((vp->v_flag & VROOT) && (vp->v_mount->mnt_flag & MNT_ROOTFS)) {
+        flags |= MNT_UPDATE;
+    #if SECURE_KERNEL
+        if ((flags & MNT_RDONLY) == 0) { error = EPERM; goto out; }
+    #endif
+    }
+
+(`bsd/vfs/vfs_syscalls.c`).  The check is compiled in, not a runtime flag, so
+the way through is to clear **MNT_ROOTFS (0x4000)** in the root mount's
+`mnt_flag` first: `vp->v_mount->mnt_flag & MNT_ROOTFS` is then false, the
+EPERM branch is skipped and HFS gets a normal rw `VFS_UPDATE` (journal
+started).  `opts/root` entry implements that; it needs one successful run of
+the code-execution chain to execute.
+
+### 126.3 The call chain is the remaining flaky part
+
+The page (`run_s1.html`) fetches `__procyon.tar` (6.47 MB) and the payload
+dylib, then uses the cve7117 addrof/read primitive plus a JIT-resident loader
+to copy the dylib image somewhere executable and `blx` its entry with
+`(payload, len)`.
+
+Failure modes seen on device, with the loader disassembled (`loader_words.json`,
+capstone):
+
+- loader is `mprotect(image, V0MAP.size, 7)` -> on error `syslog("F%x %x")`
+  and an infinite `b .` loop (93% CPU, WebContent killed by the cpu_resource
+  watchdog after 180 s).  `image` used to be `poolStart + 0xFE0000`; when the
+  JIT pool sits high (`poolStart = 0x7a7cb5a0`) that address is past
+  `0x80000000`, mprotect fails and the loop runs.  The page now checks
+  `poolStart`, and better, feeds the **dylib buffer itself** as the image base
+  (it is page-aligned: `dylibData & 0xfff == 0` in every observed run), so the
+  chain mprotects/rebase/calls in place with no pool dependency.
+- graceful groom failures: `G.addrofSetup` returns null (`RESULT noland`),
+  which the page now retries by re-navigating to itself (`?a=N`, 20 tries).
+- silent death of the WebContent process ~2 s after the chain is built, with
+  no crash log, no JetsamEvent and no `enter` line: a `tf_mlog()` to
+  `/var/mobile/Media` *before* the process was root is the likely cause
+  (sandbox kill); it was removed.
+- early WebKit crash after `START`/`GW` (groom itself), which the browser
+  reports as "a problem repeatedly occurred on this page".
+
+Sessions that did reach the entry: 12:42 and 13:03 (`run enforce=0x1`,
+`phase1 rc=0 errs=0 fsync=0`).  Both were followed by a `reboot(0)` that
+panicked the kernel inside a WebKit task (`kernel abort type 4`,
+`fault_addr=0x68`) - harmless, the phone reboots.
+
+Next session starts here: one run that reaches `pre-mount`/`post-mount` gives
+a persistent rootfs and the untether fires on the following boot.  If the
+WebKit chain keeps failing, the replacement is sockH3lix's `kexec`/PTE text
+write (already vendored under `bootstrap/sockport/`), which also removes the
+two-stage split.

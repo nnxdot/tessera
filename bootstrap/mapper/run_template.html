@@ -1,6 +1,6 @@
-<!doctype html><html><head><meta charset="utf-8"></head><body><h3 id="s">x</h3>
+<!doctype html><html><head><meta charset="utf-8"></head><body style="background:#000;color:#eee;font:16px -apple-system,Helvetica"><h3 id="s" style="margin:12px;font-weight:400;word-break:break-all">loading</h3>
 <script>
-function mark(m){ try{ var x=new XMLHttpRequest(); x.open('GET','/log?d='+encodeURIComponent(m),false); x.send(); }catch(e){} }
+function mark(m){ try{ var e=document.getElementById('s'); if(e) e.textContent=m; }catch(_){} }
 window.onerror=function(m,u,l){ mark('ONERROR '+m+' @'+l); return true; };
 </script>
 <script>var CVE7117_NOAUTO=1;</script>
