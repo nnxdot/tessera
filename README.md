@@ -71,9 +71,11 @@ artifacts/v0rtex.dylib         built armv7 iOS 10.3.3 dylib (this device)
 WebContent process has the kernel's credentials (`uid 0`, unsandboxed), so the
 callback can install packages directly with `dpkg`:
 
-- `bootstrap/v0_install.m` reads the APT + Breakfast debs from WebContent's
-  `TMPDIR/tessera/` and installs them.
-- `bootstrap/stage-debs.sh` downloads and stages those debs.
+- `bootstrap/run_payload.html` fetches the debs from the private host and
+  hands the buffer to the loader; `bootstrap/v0_payload.m` writes, verifies and
+  installs them.
+- `bootstrap/worker/` is the Cloudflare Worker at `tessera.nnx.fyi`.
+- `bootstrap/retry.sh` retries across v0rtex failures.
 - `bootstrap/README.md` records the verified syslog and the iOS 10 `dlopen`
   size limit (do not embed the debs in the dylib).
 

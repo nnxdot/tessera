@@ -1,0 +1,22 @@
+{
+  "apt7-key_0.7.25.3-3_iphoneos-arm.deb": {
+    "sha256": "5f96dcc9778aea3d5f0a02a035f14426d257c2ffe328984c8226b48ae03b77ff",
+    "size": 2962
+  },
+  "apt7-lib_0.7.25.3-14_iphoneos-arm.deb": {
+    "sha256": "b8aaa55d81cce0e30efdcc044d375d583d6294123c99266c89db7a54e37f1ef7",
+    "size": 465760
+  },
+  "apt7_0.7.25.3-9_iphoneos-arm.deb": {
+    "sha256": "09e9b0dba087ee93385b8591f3d2e0005d78187e95d8633525fd92cf045f69ab",
+    "size": 268210
+  },
+  "berkeleydb_4.6.21-5_iphoneos-arm.deb": {
+    "sha256": "6754bcc64405a837c900040420838378d81e9e1df8ea70ae50ed4f91a33d8971",
+    "size": 483432
+  },
+  "com.breakfast.app_1.1.0_iphoneos-arm.deb": {
+    "sha256": "a5c59216c997290d17bbb596525e14694a7b6aef8e3c7d7f25e105191c291f5f",
+    "size": 645584
+  }
+}

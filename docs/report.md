@@ -5722,3 +5722,42 @@ SpringBoard and can kill WebContent mid-callback; respring afterwards.
 v0rtex remains nondeterministic: successes were interleaved with
 `KERN_FAILURE` and kernel panics. The device is untethered, so a panic reboots
 and re-jailbreaks; retry with a fresh WebContent process.
+
+## 107. Private bootstrap host and self-contained install
+
+The bootstrap now lives at `https://tessera.nnx.fyi/b/<token>/` (Cloudflare
+Worker + KV; plain HTTP also works). The token path is a secret; all other
+paths 404. The Worker serves the five debs, the loader page, `cve7117.js`, and
+the installer dylib.
+
+The page downloads the debs itself. iOS 10 cannot set `responseType` on a
+synchronous XHR (`InvalidAccessError`), so it uses
+`overrideMimeType('text/plain; charset=x-user-defined')` and `responseText`.
+The debs are packed as `u32 nameLen, name, u32 dataLen, data` into one buffer.
+A second `G.addrofSetup([payload, g], ...)` captures the payload object; its
+`m_vector` (offset 16) is the data pointer. The first addrof state is unusable
+after `G.readSetup`, which is why the payload gets its own setup.
+
+The loader calls `run_v0rtex_payload(data, len)`. After the credential swap the
+payload writes the buffer, verifies each deb against a pinned SHA-256, and runs
+`dpkg -i` (three attempts). Device-verified:
+
+    TESSERA-CB tfp0=0x304207 kbase=0x9de01000 kr=0 magic=0xfeedface uid=0 euid=0 payload=1866169
+    TESSERA-PAYLOAD write 1866169 r=0
+    TESSERA-DEB apt7-lib... n=465760 r=0
+    TESSERA-DEB apt7-key... n=2962 r=0
+    TESSERA-DEB berkeleydb... n=483432 r=0
+    TESSERA-DEB apt7... n=268210 r=0
+    TESSERA-DEB com.breakfast.app... n=645584 r=0
+    TESSERA-DPKG attempt 1 status=0
+    TESSERA-DONE dpkg=0 apt=0 breakfast=0
+    V0RTEX-DONE kr=0
+
+Retry: `bootstrap/retry.sh` loops the page until APT + Breakfast exist, waits
+for the device after a panic, and refuses to run while locked. The page itself
+cannot retry because v0rtex blocks the WebContent process; the download and
+`dpkg` steps have their own retries.
+
+Remaining: the dylib is hosted but still has to be placed in Safari's container
+before the page runs. Writing the dylib from a JS buffer in the loader is the
+next step.

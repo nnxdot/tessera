@@ -5,3 +5,6 @@ dsc/
 *.ipsw
 *.ips
 /tmp/
+bootstrap/.token
+bootstrap/debs/
+bootstrap/worker/node_modules/

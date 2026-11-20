@@ -1,0 +1,1 @@
+{ "name": "tessera-bootstrap", "private": true, "type": "module", "devDependencies": { "wrangler": "^4.40.0" } }
