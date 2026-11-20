@@ -1,64 +1,63 @@
 # Private bootstrap host + payload (no Cydia)
 
-The bootstrap is served from `https://tessera.nnx.fyi/b/<token>/...`. The path
-token is a secret generated with `openssl rand -hex 16`; everything else 404s.
-Plain HTTP works too, which matters before APT exists.
+Host: `https://tessera.nnx.fyi/b/<token>/...` (Cloudflare Worker + KV; plain
+HTTP also works). The token path is a secret; everything else 404s.
 
-## Flow
+## Flow (self-contained)
 
-1. The page (`run_payload.html`) is opened on the device. Before the exploit it
-   downloads the five debs with synchronous XHR (`charset=x-user-defined`; iOS 10
-   cannot use `responseType=arraybuffer` on sync XHR).
-2. It packs them into one buffer: `u32 nameLen, name, u32 dataLen, data`.
-3. A second `G.addrofSetup([payload, g], ...)` gives the payload object's
-   address, and its `m_vector` (offset 16) is the data pointer. (The first
-   addrof state is invalidated by `G.readSetup`, so the address is captured in
-   its own setup.)
-4. The loader shellcode calls `run_v0rtex_payload(data, len)`.
-5. After v0rtex (`uid 0`, unsandboxed) the payload is written to
-   `$TMPDIR/tessera/payload.bin`, split, checked against pinned SHA-256 hashes,
-   written out, and installed with `dpkg -i` (3 attempts).
+1. `run_payload.html` fetches the installer dylib **and** the debs with
+   synchronous XHR (`charset=x-user-defined`; iOS 10 cannot use
+   `responseType=arraybuffer` on sync XHR).
+2. It packs the debs as `u32 nameLen, name, u32 dataLen, data`.
+3. `G.addrofSetup([payload, dylibBuf], ...)` captures both object addresses;
+   their `m_vector` (offset 16) values are the data pointers.
+4. The loader shellcode (`loader_self.s`, 268 bytes) calls
+   `getenv("TMPDIR")`, appends `v0rtex.dylib`, writes the dylib from the JS
+   buffer with `open/write/close` syscalls, then `dlopen`s it and calls
+   `run_v0rtex_payload(data, len)`.
+5. After v0rtex (`uid 0`, unsandboxed) the payload writes the debs, checks
+   pinned SHA-256, and runs `dpkg -i` (3 attempts).
 
-Device-verified result:
+No hardcoded Safari container UUID and no SSH staging of the dylib.
 
-    TESSERA-CB tfp0=0x304207 kbase=0x9de01000 kr=0 magic=0xfeedface uid=0 euid=0 payload=1866169
+Device-verified (last successful run):
+
+    V0RTEX-START ... payload=1866169
+    TESSERA-CB tfp0=0x304207 ... uid=0 euid=0
     TESSERA-PAYLOAD write 1866169 r=0
-    TESSERA-DEB apt7-lib_0.7.25.3-14_iphoneos-arm.deb n=465760 r=0
-    TESSERA-DEB apt7-key_0.7.25.3-3_iphoneos-arm.deb n=2962 r=0
-    TESSERA-DEB berkeleydb_4.6.21-5_iphoneos-arm.deb n=483432 r=0
-    TESSERA-DEB apt7_0.7.25.3-9_iphoneos-arm.deb n=268210 r=0
-    TESSERA-DEB com.breakfast.app_1.1.0_iphoneos-arm.deb n=645584 r=0
-    TESSERA-DPKG attempt 1 status=0
+    TESSERA-DEB apt7-lib... r=0
+    TESSERA-DEB apt7-key... r=0
+    TESSERA-DEB berkeleydb... r=0
+    TESSERA-DEB apt7... r=0
+    TESSERA-DEB com.breakfast.app... r=0
+    TESSERA-DPKG status=0
     TESSERA-DONE dpkg=0 apt=0 breakfast=0
-    V0RTEX-DONE kr=0
+
+The dylib is also written to `$TMPDIR/v0rtex.dylib` by the loader; the
+pre-staged file is no longer needed.
+
+## Untether
+
+The payload now includes the **original** `com.staturnz.procyon_1.0` deb. Its
+`postinst` runs `/usr/bin/procyon install`, which writes the untether stages
+(`/var/root/procyon/{backup,stage1,stage3.bin}`). On a fresh device this is the
+step that makes the reboot persistent. It requires `bash` (the postinst is
+`#!/bin/bash`); procyon's own bootstrap provides it.
 
 ## Retry
 
-- `retry.sh` reopens the page until `/usr/bin/apt-get` and Breakfast exist.
-  It waits for the device after a panic/reboot and refuses to poke a locked
-  phone. Set `TESSERA_URL` (the token path) and `TESSERA_PORT` (default 2232;
-  the device sshd is on 2222).
-- The page retries nothing itself: v0rtex blocks the WebContent process, so
-  the retry loop lives outside it.
-- Downloads happen in JS before the exploit; a failed fetch returns early.
-- `dpkg` is retried three times inside the payload.
+`retry.sh` reopens the page until APT + Breakfast exist. It handles the device's
+sshd moving between **2222** and **22** across reboots, waits out panics, and
+refuses to poke a locked phone. The page cannot retry v0rtex itself because the
+native call blocks WebContent; downloads and `dpkg` have their own retries.
 
-## Hosting
+## What is still outside this
 
-`worker/` is a Cloudflare Worker with a KV namespace (`TESSERA`) and the custom
-domain `tessera.nnx.fyi`. `worker/deploy-worker.sh` uploads the debs, the page,
-`cve7117.js`, and `v0rtex.dylib`, sets the token secret, and deploys. Put the
-token in `bootstrap/.token` (gitignored).
-
-## Caveats
-
-- The loader path is hardcoded to this device's Safari/WebContent container
-  (`9E483CC1-...`). For another device, regenerate the page with its container
-  path or discover it first (e.g. `exploit/tmp2.html`).
-- The dylib is hosted, but it still has to be placed in Safari's container
-  before the page runs: the page cannot write files until after code execution.
-  A future loader can write the dylib from a JS buffer first.
-- iOS 10 rejects a dylib with the debs embedded (`segment outside of code
-  signature`); keep the dylib small and carry data in JS.
-- v0rtex is nondeterministic: expect `KERN_FAILURE` and occasional panics.
-  The phone is untethered, so it reboots and re-jailbreaks.
+- A **stock-device stage0** (installing dpkg/bash/base tools from nothing) is
+  not included. The payload uses `/usr/bin/dpkg`, which on this phone came from
+  the procyon/h3lix bootstrap. A stock bootstrap image (dpkg + bash + deps)
+  and a tar/deb extractor are the next project; it cannot be verified here
+  without a stock iPhone 5.
+- Offsets are iPhone5,1 / 10.3.3. The container path is now dynamic, but other
+  SoCs/iOS builds need their own offset tables.
+- v0rtex is nondeterministic; panics reboot into the existing untether.

@@ -5761,3 +5761,25 @@ cannot retry because v0rtex blocks the WebContent process; the download and
 Remaining: the dylib is hosted but still has to be placed in Safari's container
 before the page runs. Writing the dylib from a JS buffer in the loader is the
 next step.
+
+## 108. Self-delivery, dynamic TMPDIR, procyon package, dual-port retry
+
+The loader no longer needs a hardcoded container UUID or a pre-staged dylib.
+The page fetches `v0rtex.dylib` into a JS buffer; `loader_self.s` calls
+`getenv("TMPDIR")`, appends `v0rtex.dylib`, writes the buffer with
+`open/write/close` syscalls (r12 = 5/4/6, `svc #0x80`), then `dlopen`s it and
+calls `run_v0rtex_payload`. Verified: the page produced
+`V0RTEX-START ... payload=1866169` with no dylib in the container before the
+run, and the dylib appeared at `$TMPDIR/v0rtex.dylib` (71,744 bytes).
+
+Keeping the loader at 268 bytes mattered: a 520-byte version (with the path
+buffer inline) did not reach v0rtex, while 224/292-byte payloads had worked.
+The path buffer now lives at `probe + 0xA00`, outside the copied code.
+
+The payload includes the original `com.staturnz.procyon_1.0` deb (its postinst
+runs `/usr/bin/procyon install`, writing the untether stages) plus the APT and
+Breakfast debs. `retry.sh` now probes both device SSH ports (2222 and 22) and
+follows the device across reboots.
+
+Still not covered: a stock-device stage0 (dpkg/bash/base tools) and offset
+tables for other devices. Those need a stock iPhone 5 and additional hardware.
