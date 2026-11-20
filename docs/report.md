@@ -6597,3 +6597,80 @@ Breakfast in a single run.
 Note: the page's per-step beacons were removed - each one was a KV write and
 they were draining the Cloudflare quota.  Diagnostics now come from
 `/var/mobile/Media/tessera.log` (readable over AFC) and the page's status line.
+
+## 129. The remount, done correctly (research + device data)
+
+Two independent analyses (this session and a second model) plus an 8 MB dump of
+the live kernel text (physical 0x80001000, Thumb-2) converge on the following.
+
+### 129.1 struct layouts that matter (XNU 3789, armv7)
+
+    struct mount
+      mnt_flag        0x38   bit0 MNT_RDONLY, bit14 MNT_ROOTFS
+      mnt_kern_flag   0x3c   bit 0x800 MNTK_TYPENAME_OVERRIDE,
+                             bit 0x04000000 MNTK_WANTRDWR
+      mnt_vfsstat     0x4c   (0x868 bytes)
+      mnt_data        0x8b4  -> struct hfsmount
+
+    struct hfsmount
+      hfs_flags       0x00   bit0 HFS_READ_ONLY, bit 0x80000 HFS_RDONLY_DOWNGRADE
+      hfs_logical_block_size   0x04
+      hfs_logical_block_count  0x08
+      hfs_mp          0x30   -> struct mount  (validation!)
+      hfs_devvp       0x34
+
+### 129.2 Why previous attempts did nothing
+
+- `mnt_data` was read at 0x8b8 (that is `mnt_maxreadcnt`), so the "hfsmount"
+  found there was never the real one.
+- `mount("hfs","/",MNT_UPDATE,data)` needs the *kernel* `struct hfs_mount_args`:
+  0x28 bytes, **no `fspec`**.  Passing `&"/dev/disk0s1s1"` (a `char **`) or a
+  struct with an inline path shifts every field; HFS `copyin`s it and then
+  dereferences the garbage as a pathname - that is the `memcpy` panic at
+  fault_addr 0xfffde123.
+- `MNTK_TYPENAME_OVERRIDE` is 0x800; the old code cleared 0x08000000, which is
+  `MNTK_WANTRDWR` - a bit the upgrade actually needs.
+- Durability: a root mount is journaled even when read-only
+  (`hfs_early_journal_init` runs for root), so writes land in the journal but
+  are discarded because `vcbAtrb` still has `kHFSVolumeUnmountedMask (0x100)`
+  and the journal is never replayed.  The gate is not "writes rejected", it is
+  "changes not checkpointed".
+
+### 129.3 The correct sequence (implemented in `tessera_up`)
+
+1. clear `mnt_flag & MNT_RDONLY`, `mnt_kern_flag & ~(0x800|0x04000000)`;
+2. patch `mount(2)` at `kbase+0x1020e2+1 = 0xE0` (Thumb `beq 0xd040` -> `b
+   0xe040`, skipping the compile-time SECURE_KERNEL EPERM for the root mount);
+   verify through the *uncached* physical mapping (a normal `tfp0` read shows
+   the stale cacheable line);
+3. `mount("hfs","/",MNT_UPDATE,args)` with a 0x28-byte
+   `hfs_mount_args{ uid/gid/mask = VNOVAL, rest 0 }`; `mount_common` sets
+   `MNTK_WANTRDWR`, reopens the device `FREAD|FWRITE`, HFS restarts the journal,
+   clears `vcbAtrb & 0x100` and `HFS_READ_ONLY`;
+4. checkpoints: `mnt_flag & 1 == 0`, `mnt_kern_flag & 0x04000000 == 0`,
+   `hfs_flags & 1 == 0`, `hfs_flags & 0x80000 == 0`, `vcbAtrb & 0x100 == 0`.
+
+### 129.4 Cache handling for kernel text writes
+
+Physical writes must map with `VM_FLAGS_NO_CACHE` (0x10) or the store stays in
+the D-cache; after the store, `sys_cache_control(kCacheFunctionPrepareForExecution,
+kernelVA, 4)` + barriers so the pipeline fetches the patched instruction.
+Also: **never `mach_vm_deallocate` a mapping created through the memory object**
+- the VM entry is rounded differently and `vm_map_delete` panics with
+"mismatched entry".  Leak them instead.
+
+### 129.5 Remaining blocker: the JS groom
+
+Everything above now runs.  What fails is the step before it: CVE-2017-7117's
+1 MB typed-array UAF has to be reclaimed by a JS-array butterfly, and that is a
+coin flip per page load; failed attempts either return null (retryable) or
+crash the WebContent process.  Mitigations in place: MAP_JIT loader (a private
+`mmap(RWX, MAP_JIT)` first, JSC pool offsets as fallback), no 6.4 MB payload
+for the flag test, in-page groom retries, and cache-busted, correctly-named
+retry navigation (an earlier `retry()` hardcoded `run_s1.html`, which sent
+every retry to a stale page).
+
+Next: either keep reloading until one groom lands (the upgrade then runs
+unattended and is verified by `vcbAtrb`), or replace the groom-to-native step
+with a JIT-entry patch (write `ldr r0,[pc,#4]; bx r0` + literal over a JIT'ed
+function's first bytes through the fakeobj write, then call it from JS).

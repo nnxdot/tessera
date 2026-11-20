@@ -13,6 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <mach/mach.h>
 #import <dlfcn.h>
+#import <libkern/OSCacheControl.h>
 #import <CoreFoundation/CoreFoundation.h>
 
 /* IOSurface, resolved through the dyld cache at load time. */
@@ -41,12 +42,14 @@ static uint32_t g_ttep = 0;         /* kernel translation table base */
 static uint32_t g_kbase = 0;
 static int g_phys_ok = 0;
 
-static int phys_map(uint32_t pa, uint32_t size, vm_prot_t prot, mach_vm_address_t *out)
+int phys_map(uint32_t pa, uint32_t size, vm_prot_t prot, mach_vm_address_t *out)
 {
     mach_vm_address_t a = 0;
     mach_vm_size_t sz = (((mach_vm_size_t)size + 0xfff) & ~(mach_vm_size_t)0xfff);
     uint32_t page = pa & ~0xfffu;
-    kern_return_t kr = mach_vm_map(mach_task_self(), &a, sz, 0, VM_FLAGS_ANYWHERE,
+    int flags = VM_FLAGS_ANYWHERE;
+    if (prot & VM_PROT_WRITE) flags |= VM_FLAGS_NO_CACHE;   /* bypass d-cache */
+    kern_return_t kr = mach_vm_map(mach_task_self(), &a, sz, 0, flags,
                                    g_oob, (mach_vm_offset_t)(page - g_mbase), 0,
                                    prot, prot, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS) return -1;
@@ -54,12 +57,13 @@ static int phys_map(uint32_t pa, uint32_t size, vm_prot_t prot, mach_vm_address_
     return 0;
 }
 
-static uint32_t phys_read32(uint32_t pa)
+uint32_t phys_read32(uint32_t pa)
 {
     mach_vm_address_t a = 0;
     if (phys_map(pa, 4, VM_PROT_READ, &a) != 0) return 0xffffffffu;
     uint32_t v = *(volatile uint32_t *)(uintptr_t)(a + (pa & 0xfffu));
-    mach_vm_deallocate(mach_task_self(), a, 0x1000);
+    /* do not deallocate: the VM entry the memory object creates does not
+       always match the requested size (vm_map_delete asserts on mismatch) */
     return v;
 }
 
@@ -69,7 +73,6 @@ static int phys_write(uint32_t pa, const void *buf, uint32_t len)
     if (phys_map(pa, len, VM_PROT_READ | VM_PROT_WRITE, &a) != 0) return -1;
     memcpy((void *)(uintptr_t)(a + (pa & 0xfffu)), buf, len);
     __sync_synchronize();
-    mach_vm_deallocate(mach_task_self(), a, ((len + 0xfff) & ~0xfffu));
     return 0;
 }
 
@@ -110,7 +113,14 @@ int ktext_byte(uint32_t va, uint8_t b)
 {
     uint32_t pa = kvtophys(va);
     if (pa == 0) return -1;
-    return phys_write8(pa, b);
+    __sync_synchronize();                     /* dsb: store drains to PoU */
+    int r = phys_write8(pa, b);
+    /* armv7: dcache sync + icache invalidate by VA, then dsb/isb before the
+       patched instruction may be fetched.  This is the path jailbreaks used;
+       it does not validate the VA against the user map. */
+    sys_cache_control(kCacheFunctionPrepareForExecution, (void *)(uintptr_t)va, 4);
+    __sync_synchronize();
+    return r;
 }
 
 static void ios_set_num(CFMutableDictionaryRef d, const char *k, int32_t v)
@@ -214,7 +224,8 @@ int phys_init(uint32_t ucred, uint32_t kernproc, uint32_t kb)
         volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(scan + off);
         if (p[0] == 0xfeedfaceu && p[3] == 2) { found = off; break; }
     }
-    mach_vm_deallocate(self, scan, scansz);
+    /* leave the scan mapping in place: deleting it can trip the VM's
+       "mismatched entry" assertion (see above) */
     if (!found) { NSLog(@"TESSERA-PHYS no kernel header"); phys_log("phys: no kernel header"); goto out; }
     g_mbase = 0x80001000u - found;
 

@@ -22,6 +22,24 @@ _tessera_loader:
     @ L_dest is the base of JSC's executable pool.  How much of it is
     @ actually mapped varies per process, so try the largest in-pool spot
     @ first and walk down until mprotect accepts the whole image.
+    @ 1) Ask for a private MAP_JIT region first: executable memory obtained
+    @    this way is exempt from the codesigning check by construction.
+    mov     r0, #0
+    ldr     r1, L_len
+    add     r1, r1, #0x1000
+    mov     r2, #7
+    ldr     r3, L_jitflags
+    mvn     r5, #0
+    mov     r6, #0
+    push    {r5, r6}
+    ldr     r4, L_mmap
+    blx     r4
+    add     sp, sp, #8
+    mov     r7, r0
+    cmp     r7, #0
+    bge     21f
+
+    @ 2) fall back to offsets inside JSC's pool
     ldr     r6, L_dest
     cmp     r6, #0
     beq     20f
@@ -255,3 +273,4 @@ L_offs:     .word 0x00FC0000
             .word 0x00100000
             .word 0x00080000
 L_noff:     .word 6
+L_jitflags: .word 0x00001802
