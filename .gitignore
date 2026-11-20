@@ -10,3 +10,4 @@ bootstrap/debs/
 bootstrap/worker/node_modules/
 .taste-skill/
 bootstrap/worker/.wrangler/
+.wrangler/
