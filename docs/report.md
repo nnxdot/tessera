@@ -6674,3 +6674,19 @@ Next: either keep reloading until one groom lands (the upgrade then runs
 unattended and is verified by `vcbAtrb`), or replace the groom-to-native step
 with a JIT-entry patch (write `ldr r0,[pc,#4]; bx r0` + literal over a JIT'ed
 function's first bytes through the fakeobj write, then call it from JS).
+
+## 130. Groom reliability: drain and pin the 1 MB class
+
+CVE-2017-7117's addrof requires the JS-array butterfly to reclaim the exact
+1 MB block the type confusion frees.  If the allocator already has other free
+1 MB blocks, the butterfly takes one of those and `addrofSetup` returns null
+(the `A1 fail` path) or the markers land in the wrong place.
+
+The page now allocates 24 x `Uint32Array(262144)` (1 MB each) after the
+warm-up and pins them in `window.__pins`, so the only free 1 MB block when the
+victim is freed is the victim's own.  Attempts that still fail now fail
+cleanly (`RESULT noland`) instead of corrupting unrelated allocations.
+
+Combined with the earlier fixes (correct retry navigation, MAP_JIT loader,
+payload-free flag test) this is the configuration to test: `run_up4.html`
+served locally, entry `tessera_up`, no payload.
