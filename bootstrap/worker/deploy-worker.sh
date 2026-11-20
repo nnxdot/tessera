@@ -17,11 +17,13 @@ for f in "$DIR"/../../bootstrap/debs/*.deb; do
   case "$base" in com.breakfast.app.deb) base=com.breakfast.app_1.1.0_iphoneos-arm.deb;; esac
   npx wrangler kv key put "deb:$base" --path "$f" --namespace-id "$NS" --remote
 done
-npx wrangler kv key put "file:run.html" --path "$DIR/../run_payload.html" --namespace-id "$NS" --remote
 npx wrangler kv key put "file:cve7117.js" --path "$DIR/../cve7117.js" --namespace-id "$NS" --remote 2>/dev/null || true
 for f in landing.html index.html style.css app.js logo.svg; do
   npx wrangler kv key put "file:$f" --path "$DIR/../../site/$f" --namespace-id "$NS" --remote
 done
-[ -f "$DIR/../v0rtex.dylib" ] && npx wrangler kv key put "file:v0rtex.dylib" --path "$DIR/../v0rtex.dylib" --namespace-id "$NS" --remote
-[ -f "$DIR/../stage0/stage0.tar" ] && npx wrangler kv key put "file:__stage0.tar" --path "$DIR/../stage0/stage0.tar" --namespace-id "$NS" --remote
+npx wrangler kv key put "file:v0rtex.dylib" --path "$DIR/../../artifacts/v0rtex-map.dylib" --namespace-id "$NS" --remote
+npx wrangler kv key put "file:v0map.js" --path "$DIR/../run/v0map.js" --namespace-id "$NS" --remote
+npx wrangler kv key put "file:run.html" --path "$DIR/../run/run.html" --namespace-id "$NS" --remote
+npx wrangler kv key put "file:__procyon.tar" --path "$DIR/../procyon/__procyon.tar" --namespace-id "$NS" --remote
+npx wrangler kv key put "file:__stage0.tar" --path "$DIR/../stage0/stage0.tar" --namespace-id "$NS" --remote
 echo "deployed: https://tessera.nnx.fyi/b/$TOKEN/run.html"

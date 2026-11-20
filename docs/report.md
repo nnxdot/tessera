@@ -5841,3 +5841,110 @@ recovery fit without scrolling.
 
 Verified live: `/`, assets, console, console assets, and `run.html` all 200;
 a wrong token 404; 320x568 and 1440x900 have no overflow or console errors.
+
+## 111. Stock shippability: AMFI, and the end of `dlopen`
+
+The Cydia-free installer worked, but it was not stock-shippable. The first
+stage wrote a dylib to `$TMPDIR` and `dlopen`ed it. On stock:
+
+- `com.apple.WebKit.WebContent` carries `dynamic-codesigning` and
+  `seatbelt-profiles` only. It does **not** carry
+  `com.apple.private.amfi.can-load-unsigned-code` or
+  `disable-library-validation`.
+- `amfid` is running on stock. On this lab phone it is absent because procyon
+  patched the kernel at boot.
+
+So the old `dlopen` stage was relying on the jailbreak it was supposed to
+install. Fixed by removing `dlopen` from the chain (section 112).
+
+## 112. JIT mapper: first stage with no file-backed code
+
+The page now carries the installer dylib as bytes and maps it itself
+(`bootstrap/mapper`):
+
+1. The JSC exploit gives addrof/arb read/arb write and code exec in WebContent.
+2. Freshly fetched image bytes are relocated in JS: every external bind is
+   patched with `symbol + shared_cache_slide`. The bind/rebase plan is produced
+   offline by `llvm-objdump --macho --bind/--rebase` and resolved against the
+   armv7s dyld shared cache.
+3. The proven JIT-write chain copies a 424-byte ARM loader into the JIT code
+   page and jumps to it. The loader:
+   - `mmap(NULL, 0x10000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)`
+     (`MAP_JIT` is refused for WebContent on this kernel; plain anon RW +
+     `mprotect` is the JSC pattern),
+   - copies the image and adds the load base to every rebase slot,
+   - `mprotect`s `__TEXT` RX and `__DATA` RW,
+   - `sys_cache_control(2, base, len)`,
+   - switches to a fresh 128 KB stack,
+   - calls `base + entry(payload, len)`.
+4. No file is executed and no code signature is checked by AMFI for the image.
+
+Device-verified (`TESSERA-MAP-ENTRY ok uid=501`), then the real entry:
+
+    V0RTEX-START base=0x80001000
+    TESSERA-CB tfp0=0x304407 kbase=0x97001000 kr=0 magic=0xfeedface uid=0 euid=0
+    TESSERA-DONE dpkg=0 apt=0 breakfast=0
+    V0RTEX-DONE kr=0
+
+all with **no `dlopen`**.
+
+## 113. Rootfs and AMFI on stock: procyon's own patch table
+
+Two stock blockers remain after `tfp0`:
+
+- `/` is read-only; `mount("hfs", "/", MNT_UPDATE, &fs)` as root returns
+  **EPERM** on this kernel (measured on the lab device with `/` remounted RO).
+- Unsigned `execve` (`dpkg`, `bash`, procyon) is refused by AMFI.
+
+procyon solves both with a kernel patch set that it applies at boot from
+`/var/root/procyon/stage3.bin`. That file is plain JS with the computed
+addresses for this exact kernel (xnu-3789.70.16~4, S5L8950X):
+
+    mount_patch 0x801030e2   (byte +1 -> 0xe0: conditional branch -> b)
+    cs_system_require_lv 0x8025f646 (halfword -> 0x2000: return 0)
+    csops_patch 0x8027f29a
+    amfi_cred_label_update_execve 0x807ea040
+    amfi_vnode_check_signature   0x807eaf8c
+    amfi_loadEntitlementsFromVnode 0x807e9a98
+    amfi_vnode_check_exec        0x807eb3cc
+    amfi_cs_flags_patch          0x807ea066
+    proc_enforce 0x803fe20c, i_can_has_debugger 0x80391428/0x80437ea0
+    vm_map_enter / vm_map_protect / vm_fault_enter …
+
+Addresses are kernel-physical (base `0x80001000`); the kernel is mapped at
+`0x80001000 + slide`, and `kbase` is `0x97001000` on every boot. The offline
+kernelcache was decompressed and each site checked: `mount_patch` really is a
+`beq` that becomes `b`, `cs_system_require_lv` is `movs r0,#1`, the AMFI sites
+are inside `__PRELINK_TEXT,__text`. The payload applies the same bytes through
+`tfp0`, guarded like procyon (`if proc_enforce == 0, already patched`).
+
+## 114. Two-stage stock install
+
+Stage 1 (stock, one page load):
+
+1. v0rtex → `tfp0` → kernproc credentials (root, unsandboxed).
+2. Patch `mount_patch`, `mprotect`, remount `/` RW.
+3. Apply the AMFI/cs patches if `proc_enforce != 0`.
+4. Extract `__procyon.tar` to `/` — the exact file-set `procyon install`
+   produces (no installer is executed).
+5. Extract stage0 and, if AMFI is now off, `dpkg -i` apt7/apt7-lib/apt7-key/
+   berkeleydb/Breakfast. Otherwise stop and say "reboot".
+
+After that boot procyon is the untether: the Wi-Fi loader job is a symlink to
+racoon, racoon reads the crafted config, stage2/stage3 patch the kernel
+(AMFI, csops, mount, sandbox), and the device is permanently jailbroken. A
+second page load (stage 2) finishes stage0/apt/Breakfast if stage 1 could not.
+
+## 115. Open items
+
+- v0rtex is unreliable: long failure streaks (`kr=268435471`, or a crash
+  inside the exploit). 4 consecutive end-to-end successes were observed
+  through the mapper, then a streak of failures on later boots. The page
+  retries; the exploit needs a better success rate or a different kernel bug.
+- The mount/AMFI writes are validated offline against the kernelcache and the
+  table is procyon's, but a successful `tfp0` run on a *stock* boot is still
+  needed to see them land (the lab device is already patched, and the guard
+  short-circuits).
+- `mprotect(PROT_EXEC)` on stock relies on WebContent's `dynamic-codesigning`
+  entitlement, the same path JSC uses for its JIT pool; to be confirmed on the
+  first stock run.
