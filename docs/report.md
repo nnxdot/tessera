@@ -6764,3 +6764,31 @@ installer.  Route A (§131: write the blob into an uncalled function's JIT code
 and call it normally, no fake object) exists for exactly this crash and has not
 yet had a landing to prove it.  If its landing rate is also poor, the right move
 is a more reliable first primitive, not more retries.
+
+## 134. Measurement: the groom only lands on the first try in a document
+
+Counted from today's request/mark logs (local server, so every page load and
+every mark is recorded):
+
+    52 page loads, 2 groom successes, both "try=1"
+    0 successes from the in-place retry loop (tries 2..12)
+
+The in-place loop was therefore counter-productive: a failed groom leaves a
+dangling typed array behind, and the next attempt works on a corrupted heap -
+those loads crash before they can even log a failure.  `run_fresh.html` now
+does exactly one attempt per document and reloads on failure.
+
+Also measured: a successful groom still died at `fn(p,true)` with
+`EXC_BAD_ACCESS 0x0c` in JavaScriptCore, i.e. the fake-JSFunction call.
+
+With ~4% per load and a crash-prone final call, a one-tap installer cannot be
+made reliable by retry code alone on this primitive.  The two honest options:
+
+1. Route A (§131) removes the fake-object call and the JSC crash, but still
+   inherits the ~4% groom.  A 20-load budget would be ~56% end-to-end; 50
+   loads ~87%, which is only acceptable with an unattended auto-reload loop.
+2. A different first primitive (more reliable WebKit bug or a non-WebKit
+   entry) is the only way to reach a one-tap install.
+
+The installer logic downstream of the primitive is finished and documented
+(§125-133) and does not need to change for either option.
