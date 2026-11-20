@@ -15,20 +15,23 @@ Ls\@:       .asciz "\str"
 
  .globl _tessera_loader
 _tessera_loader:
-    @ mmap(NULL, len, RW, MAP_PRIVATE|MAP_ANON, -1, 0)
-    ldr     r4, L_mmap
-    mov     r0, #0
-    ldr     r1, L_len
-    mov     r2, #3
-    ldr     r3, L_flags
-    mvn     r5, #0
-    mov     r6, #0
-    push    {r5, r6}
-    blx     r4
-    add     sp, sp, #8
-    mov     r7, r0
+    @ Only one MAP_JIT entry may exist per address space and JSC owns it,
+    @ so a second MAP_JIT mmap fails.  The page instead passes an address
+    @ at the end of JSC's 16 MB executable pool; make that writable,
+    @ copy/rebase there, then set RX/RW exactly as before.
+    ldr     r7, L_dest
     cmp     r7, #0
-    blt     8f
+    beq     20f
+    ldr     r4, L_mprot
+    mov     r0, r7
+    ldr     r1, L_len
+    mov     r2, #7
+    blx     r4
+    cmp     r0, #0
+    blt     20f
+    b       21f
+20: b       8f
+21:
 
     @ copy the image
     ldr     r8, L_src
@@ -88,10 +91,12 @@ _tessera_loader:
     ldr     r3, L_flags
     mvn     r5, #0
     mov     r6, #0
-    push    {r5, r6}
+    mov     r10, #0
+    mov     r12, #0
+    push    {r5, r6, r10, r12}
     ldr     r4, L_mmap
     blx     r4
-    add     sp, sp, #8
+    add     sp, sp, #16
     mov     r8, r0
     cmp     r8, #0
     bge     3f
@@ -109,10 +114,12 @@ _tessera_loader:
     ldr     r3, L_flags
     mvn     r5, #0
     mov     r6, #0
-    push    {r5, r6}
+    mov     r10, #0
+    mov     r12, #0
+    push    {r5, r6, r10, r12}
     ldr     r4, L_mmap
     blx     r4
-    add     sp, sp, #8
+    add     sp, sp, #16
     mov     r8, r0
     cmp     r8, #0
     bge     4f
@@ -130,10 +137,12 @@ _tessera_loader:
     ldr     r3, L_flags
     mvn     r5, #0
     mov     r6, #0
-    push    {r5, r6}
+    mov     r10, #0
+    mov     r12, #0
+    push    {r5, r6, r10, r12}
     ldr     r4, L_mmap
     blx     r4
-    add     sp, sp, #8
+    add     sp, sp, #16
     mov     r8, r0
     cmp     r8, #0
     bge     5f
@@ -220,6 +229,8 @@ L_tab:      .word 0x1111110e
 L_malloc:   .word 0x1111110f
 L_textend:  .word 0x11111110
 L_datasize: .word 0x11111111
+L_imgflags: .word 0x11111112
+L_dest:     .word 0x11111113
 L_sz256k:   .word 0x00040000
 L_sz64k:    .word 0x00010000
 L_hsz:      .word 0x00020000

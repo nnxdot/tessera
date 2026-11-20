@@ -6250,3 +6250,44 @@ The worker now serves the console at `/` and the run page plus every payload
 `__procyon.tar`) as root-level names. The `/b/<token>/` path still works but
 is no longer required. This is an open install endpoint: anyone who knows
 `tessera.nnx.fyi` can fetch it. Still no public listing and still `noindex`.
+
+## 121. Stock mount: HFS refuses the upgrade; direct call designed, v0rtex is the blocker
+
+On stock the whole chain runs: v0rtex lands (`TESSERA-CB … uid=0 euid=0`),
+the loader executes from JSC's JIT pool (`T…` lines), and the mount bypass
+gets past the syscall's rootfs check.  But the HFS volume itself stays
+read-only:
+
+- clearing `MNT_ROOTFS` lets `mount()` return 0 and `statfs` report `ro=0`,
+  yet `open("/x", O_CREAT)` returns **EINVAL**;
+- clearing `VROOT` returns EINVAL from the VFS itself
+  (`vfs_syscalls.c`: update requires `vp->v_flag & VROOT`);
+- remounting ro then rw returns EINVAL for both;
+- a second rw mount of `/dev/disk0s1s1` returns **EBUSY**.
+
+Cause, from the HFS source: a write-upgrade on a volume with
+`kHFSVolumeInconsistentMask` returns EINVAL unless `MNT_ROOTFS` is set, and
+the syscall only permits the rootfs upgrade when `MNT_RDONLY` is requested.
+No single mount flag state satisfies both.
+
+So the payload now calls the HFS mount op directly through v0rtex's KCALL
+(`v0rtex_kcall` is exported; `mnt_op->vfs_mount` and `vfs_context_current`
+come from the kernelcache symbol table), with `MNT_ROOTFS` intact and
+`MNT_UPDATE` set.  That call is **untested**: every boot since 01:38 panics
+inside v0rtex before the callback.
+
+### v0rtex on stock is streaky
+
+One boot (`kbase=0x9fa01000`) landed v0rtex 12 times in a row; the next
+boots (`0x8a001000`, `0x9ba01000`) panic on attempt 1.  One deep run reached
+`kernproc addr: … success` before panicking, i.e. inside the fake-task-port
+stage.  This matches section 115's known unreliability; the direct mount
+call needs one boot where v0rtex survives.
+
+### Safety gate
+
+Stage 1 now probes `/usr` for writability and refuses to extract anything if
+it is not writable (`TESSERA-STAGE1-SKIP`).  Earlier, extracting only the
+`/var` half of procyon wrote its `disabled.plist`, which disables SpringBoard
+and backboardd, leaving the phone stuck at the Apple logo; a restore was
+needed.  That can no longer happen.

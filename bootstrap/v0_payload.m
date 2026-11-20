@@ -14,6 +14,8 @@
 #import "offsets.h"
 
 extern char **environ;
+extern kptr_t v0rtex_kcall(kptr_t,kptr_t,kptr_t,kptr_t,kptr_t,kptr_t,kptr_t,kptr_t);
+extern int g_untar_errors;
 extern kptr_t g_v0_self_proc;
 extern int extract_tgz(const char *archive, const char *dst);
 extern kern_return_t mach_vm_read_overwrite(vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t, mach_vm_size_t*);
@@ -146,8 +148,9 @@ static int kvwrite32(task_t tfp0, kptr_t va, uint32_t v)
 /* Root mount via our own proc: open("/") -> filedesc -> vnode -> v_mount.
    Offsets from procyon's table for this kernel.  v_mount is vnode+0x84 and
    mnt_flag is mount+0x38 (matches the mount(2) check). */
-static kptr_t root_mount_addr(task_t tfp0)
+static kptr_t root_vnode_mount(task_t tfp0, kptr_t *vnode_out)
 {
+    if (vnode_out) *vnode_out = 0;
     if (!g_v0_self_proc) return 0;
     chdir("/");
     int fd = open("/", O_RDONLY);
@@ -160,10 +163,41 @@ static kptr_t root_mount_addr(task_t tfp0)
              kvread32(tfp0, fglob + 0x28, &vnode) == 0 && vnode &&
              kvread32(tfp0, vnode + 0x84, &vmount) == 0 && vmount;
     close(fd);
-    return ok ? (kptr_t)vmount : 0;
+    if (!ok) return 0;
+    if (vnode_out) *vnode_out = vnode;
+    return (kptr_t)vmount;
 }
 
 #define MNT_ROOTFS_FLAG 0x4000u
+
+static uint32_t find_mnt_op(task_t tfp0, kptr_t kbase, kptr_t mp)
+{
+    uint32_t lo = (uint32_t)kbase, hi = (uint32_t)(kbase + 0x02000000u);
+    uint32_t op = 0, fn = 0;
+    if (kvread32(tfp0, mp + 0x14, &op) == 0 && op >= lo && op < hi &&
+        kvread32(tfp0, op, &fn) == 0 && fn >= lo && fn < hi)
+        return op;
+    for (uint32_t off = 0x10; off < 0x100; off += 4) {
+        op = 0; fn = 0;
+        if (kvread32(tfp0, mp + off, &op) == 0 && op >= lo && op < hi &&
+            kvread32(tfp0, op, &fn) == 0 && fn >= lo && fn < hi)
+            return op;
+    }
+    return 0;
+}
+
+static void probe_path(const char *tag, const char *path, int flags, mode_t mode)
+{
+    errno = 0;
+    int fd = open(path, flags, mode);
+    int e = errno;
+    NSLog(@"TESSERA-PROBE %s %s fd=%d errno=%d", tag, path, fd, e);
+    if (fd >= 0) {
+        if (flags & O_CREAT) { (void)!write(fd, "x", 1); }
+        close(fd);
+        if (flags & O_CREAT) unlink(path);
+    }
+}
 
 
 
@@ -248,11 +282,11 @@ static int apply_amfi_patches(task_t tfp0, kptr_t kbase)
     return bad;
 }
 
-static int remount_rootfs_rw(void)
+static int remount_rootfs_rw(int force)
 {
     struct statfs fs;
     if (statfs("/", &fs) != 0) return -errno;
-    if (!(fs.f_flags & MNT_RDONLY)) return 0;
+    if (!force && !(fs.f_flags & MNT_RDONLY)) return 0;
     /* hfs MNT_UPDATE takes a char ** to the device path, not a statfs.
        Passing the statfs returns EFAULT (observed as rw=-14). */
     const char *dev = "/dev/disk0s1s1";
@@ -293,22 +327,79 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
     int stock = (kread32(tfp0, kbase, P_PROC_ENFORCE, &enf) == 0 && enf != 0);
     NSLog(@"TESSERA-AMFI stock=%d proc_enforce=0x%x (deferred)", stock, (unsigned)enf);
 
-    kptr_t rootmnt = root_mount_addr(tfp0);
-    uint32_t mflags = 0;
-    int have = (rootmnt && kvread32(tfp0, rootmnt + 0x38, &mflags) == 0);
-    if (have && (mflags & MNT_ROOTFS_FLAG))
-        NSLog(@"TESSERA-MOUNTFLAGS clear w=%d", kvwrite32(tfp0, rootmnt + 0x38,
-              mflags & ~MNT_ROOTFS_FLAG));
-    int rw = remount_rootfs_rw();
-    if (have) {
-        uint32_t now = mflags;
-        kvread32(tfp0, rootmnt + 0x38, &now);
-        kvwrite32(tfp0, rootmnt + 0x38, now | MNT_ROOTFS_FLAG);
+    /* HFS refuses a write-upgrade (EINVAL) on an inconsistent volume unless
+       MNT_ROOTFS is set.  Do a real ro -> rw transition: remount ro (allowed
+       by the stock check when MNT_RDONLY is requested), then upgrade with
+       VROOT cleared so the vfs rootfs check is bypassed while HFS still sees
+       the root mount. */
+    kptr_t rootvnode = 0;
+    kptr_t rootmnt = root_vnode_mount(tfp0, &rootvnode);
+    uint32_t vf = 0, mflags = 0;
+    int havev = (rootvnode && kvread32(tfp0, rootvnode + 0x2c, &vf) == 0);
+    int havem = (rootmnt && kvread32(tfp0, rootmnt + 0x38, &mflags) == 0);
+    const char *rdev = "/dev/disk0s1s1";
+    if (havem && !(mflags & MNT_RDONLY)) {
+        errno = 0;
+        int rr = mount("hfs", "/", MNT_UPDATE | MNT_RDONLY, &rdev);
+        NSLog(@"TESSERA-REMOUNT ro rc=%d errno=%d", rr, errno);
     }
-    NSLog(@"TESSERA-MOUNTFLAGS mnt=0x%x before=0x%08x have=%d", (unsigned)rootmnt,
-          (unsigned)mflags, have);
+    if (havev) kvwrite32(tfp0, rootvnode + 0x2c, vf & ~1u);
+    errno = 0;
+    int rw = mount("hfs", "/", MNT_UPDATE, &rdev);
+    int rwe = errno;
+    if (havev) kvwrite32(tfp0, rootvnode + 0x2c, vf);
+    NSLog(@"TESSERA-REMOUNT rw rc=%d errno=%d vnode=0x%x vf=0x%08x mflags=0x%08x",
+          rw, rwe, (unsigned)rootvnode, (unsigned)vf, (unsigned)mflags);
+    if (rw != 0) rw = -rwe;
+
+    /* Bypass mount(2) entirely: call the HFS mount op through v0rtex's
+       KCALL with MNT_UPDATE set and MNT_ROOTFS intact.  The syscall-only
+       rootfs check is what keeps blocking the upgrade. */
+    uint32_t mnt_op = find_mnt_op(tfp0, kbase, rootmnt);
+    uint32_t hfs_mount = 0;
+    if (mnt_op) kvread32(tfp0, mnt_op, &hfs_mount);
+    kptr_t vctx = v0rtex_kcall(kva_of(kbase, 0x8011307eu), 1, 0, 0, 0, 0, 0, 0);
+    NSLog(@"TESSERA-HFSMOUNT mnt=0x%x op=0x%x fn=0x%x ctx=0x%x flags=0x%08x",
+          (unsigned)rootmnt, (unsigned)mnt_op, (unsigned)hfs_mount, (unsigned)vctx,
+          (unsigned)mflags);
+    if (hfs_mount && vctx) {
+        char margs[256];
+        memset(margs, 0, sizeof margs);
+        *(const char **)margs = "/dev/disk0s1s1";
+        uint32_t nf = (mflags | 0x10000u) & ~1u;   /* MNT_UPDATE, clear RDONLY */
+        kvwrite32(tfp0, rootmnt + 0x38, nf);
+        kptr_t hr = v0rtex_kcall((kptr_t)hfs_mount, (kptr_t)rootmnt, 0,
+                                 (kptr_t)margs, vctx, 0, 0, 0);
+        uint32_t post = (hr == 0) ? (mflags & ~0x10000u & ~1u) : mflags;
+        kvwrite32(tfp0, rootmnt + 0x38, post);
+        NSLog(@"TESSERA-HFSMOUNT r=%d post=0x%08x", (int)hr, (unsigned)post);
+        probe_path("hfsm-write", "/usr/.tessera-probe",
+                   O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    }
+    probe_path("write-root2", "/.tessera-probe", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    probe_path("write-usr2", "/usr/.tessera-probe", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+
+    /* Never touch the payload tars unless the rootfs really accepts writes:
+       extracting only the /var half of procyon disables SpringBoard and
+       leaves the device headless. */
+    if (stock) {
+        errno = 0;
+        int wfd = open("/usr/.tessera-w", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        int werr = errno;
+        if (wfd >= 0) { close(wfd); unlink("/usr/.tessera-w"); }
+        NSLog(@"TESSERA-ROOTFS-WRITE fd=%d errno=%d", wfd, werr);
+        if (wfd < 0) {
+            NSLog(@"TESSERA-STAGE1-SKIP rootfs read-only; nothing extracted");
+            return KERN_SUCCESS;
+        }
+    }
     NSLog(@"TESSERA-ROOTFS rw=%d dpkg=%d procyon=%d", rw,
           access("/usr/bin/dpkg", X_OK), access("/var/root/procyon/stage3.bin", F_OK));
+    probe_path("write-root", "/.tessera-probe", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    probe_path("write-usr", "/usr/.tessera-probe", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    probe_path("write-varroot", "/var/root/.tessera-probe", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    probe_path("read-procyon", "/var/root/procyon/stage3.bin", O_RDONLY, 0);
+    probe_path("read-dpkg", "/usr/bin/dpkg", O_RDONLY, 0);
 
     if (!g_data || g_len < 8) { NSLog(@"TESSERA-FAIL empty payload"); return KERN_FAILURE; }
 
@@ -357,18 +448,22 @@ static kern_return_t v0_cb(task_t tfp0, kptr_t kbase, void *data)
         if (wr == 0) npaths++;
     }
 
+    const char *xdst = "/";
     if (procyon_path[0] && access("/var/root/procyon/stage3.bin", F_OK) != 0) {
-        int er = extract_tgz(procyon_path, "/");
-        NSLog(@"TESSERA-STAGE1 extract rc=%d procyon=%d loader=%d",
-              er, access("/var/root/procyon/stage3.bin", F_OK),
+        int er = extract_tgz(procyon_path, xdst);
+        NSLog(@"TESSERA-STAGE1 extract rc=%d errs=%d procyon=%d loader=%d",
+              er, g_untar_errors, access("/var/root/procyon/stage3.bin", F_OK),
               access("/usr/libexec/wifiFirmwareLoaderLegacy", F_OK));
+        probe_path("post-procyon", "/var/root/procyon/stage3.bin", O_RDONLY, 0);
     }
 
     if (stage0_path[0] && (access("/usr/bin/dpkg", X_OK) != 0 ||
         access("/var/tmp/tessera/force-stage0", F_OK) == 0)) {
         NSLog(@"TESSERA-STAGE0 extract start");
-        int er = extract_tgz(stage0_path, "/");
-        NSLog(@"TESSERA-STAGE0 extract rc=%d dpkg=%d", er, access("/usr/bin/dpkg", X_OK));
+        int er = extract_tgz(stage0_path, xdst);
+        NSLog(@"TESSERA-STAGE0 extract rc=%d errs=%d dpkg=%d", er, g_untar_errors,
+              access("/usr/bin/dpkg", X_OK));
+        probe_path("post-dpkg", "/usr/bin/dpkg", O_RDONLY, 0);
     } else {
         NSLog(@"TESSERA-STAGE0 skipped (dpkg=%d)", access("/usr/bin/dpkg", X_OK));
     }

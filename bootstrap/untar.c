@@ -7,6 +7,8 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+
+int g_untar_errors = 0;
 #ifdef USE_DLOPEN_ZLIB
 #include <dlfcn.h>
 typedef void *gzFile;
@@ -60,10 +62,10 @@ static int mkpath(const char *path, mode_t mode)
     for (char *p = tmp + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST) { g_untar_errors++; return -1; }
         *p = '/';
     }
-    if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1;
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) { g_untar_errors++; return -1; }
     return 0;
 }
 
@@ -185,18 +187,18 @@ int extract_tgz(const char *archive, const char *dst)
             char *slash = strrchr(parent, '/');
             if (slash) { *slash = 0; mkpath(parent, 0755); }
             unlink(path);
-            if (symlink(lnk, path) != 0) fprintf(stderr, "symlink %s: %s\n", path, strerror(errno));
+            if (symlink(lnk, path) != 0) { g_untar_errors++; fprintf(stderr, "symlink %s: %s\n", path, strerror(errno)); }
         } else if (type == '1') {
             char target[MAXPATH];
             if (safe_join(target, sizeof target, dst, lnk) == 0) {
                 unlink(path);
-                if (link(target, path) != 0) fprintf(stderr, "link %s: %s\n", path, strerror(errno));
+                if (link(target, path) != 0) { g_untar_errors++; fprintf(stderr, "link %s: %s\n", path, strerror(errno)); }
             }
         } else if (type == '0' || type == '\0' || type == '7') {
             char parent[MAXPATH];
             snprintf(parent, sizeof parent, "%s", path);
             char *slash = strrchr(parent, '/');
-            if (slash) { *slash = 0; if (mkpath(parent, 0755) != 0) { fprintf(stderr, "mkdir %s: %s\n", parent, strerror(errno)); } }
+            if (slash) { *slash = 0; if (mkpath(parent, 0755) != 0) { g_untar_errors++; fprintf(stderr, "mkdir %s: %s\n", parent, strerror(errno)); } }
             if (strstr(path, "/var/lib/dpkg/status") && access(path, F_OK) == 0) {
                 unsigned long long left = size;
                 unsigned char buf[65536];
@@ -208,7 +210,7 @@ int extract_tgz(const char *archive, const char *dst)
                 }
             } else {
                 int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, mode ? mode : 0644);
-                if (fd < 0) { fprintf(stderr, "open %s: %s\n", path, strerror(errno)); }
+                if (fd < 0) { g_untar_errors++; fprintf(stderr, "open %s: %s\n", path, strerror(errno)); }
                 else {
                     unsigned long long left = size;
                     unsigned char buf[65536];

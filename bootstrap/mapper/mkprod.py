@@ -70,6 +70,8 @@ if mode == "loader":
         15: "(V0MAP.extra.malloc+slide)>>>0",
         16: "V0MAP.textend",
         17: "V0MAP.datasize",
+        18: "0x1802",
+        19: "((poolStart + 0x1000000 - 0x20000)>>>0)",
     }
 else:
     # ad-hoc blobs patch their own syslog literal (sentinel 1)
