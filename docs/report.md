@@ -6792,3 +6792,37 @@ made reliable by retry code alone on this primitive.  The two honest options:
 
 The installer logic downstream of the primitive is finished and documented
 (§125-133) and does not need to change for either option.
+
+## 135. CVE-2017-7064 and CVE-2018-4233 are not usable on 10.3.3
+
+Both were tested read-only on the device before writing any exploit code:
+
+- **CVE-2017-7064** (`JSArray::appendMemcpy` copying an undecided butterfly):
+  the P0 PoC run 2x20000 times reports `nonzero=0` on this build.  The CVE says
+  "iOS before 10.3.3 is affected"; 10.3.3 ships the fix, so the P0 article's
+  "10.3 until 10.3.3" is a version-check approximation, not availability.
+- **CVE-2018-4233** (DFG `CreateThis` + Proxy side-effect confusion, saelo's
+  public addrof): the leaked values come back as objects (`verdict=no-celltag`),
+  i.e. the JIT bails out; the hole is not present in JSC 603.3.8.
+
+Consequence: 10.3.3's JavaScriptCore is old enough that 2018-era primitives do
+not reach it, and the 2014-2017 bugs that would are either fixed in 10.3.3 or
+are the same class as CVE-2017-7117 (UAF/type-confusion with a probabilistic
+step).  A reliable web-only stage 1 for 10.3.3 needs a 2017-era JSC bug that is
+still present in 603.3.8 and has a *deterministic* primitive; that is research,
+not retry tuning.
+
+## 136. Failure composition of the current primitive (measured)
+
+With a fresh document and a single groom attempt the groom landed 1/1 in the
+last test (`A1 ok try=1`, chain reached `BUILT`/`HOT`), but the exploit has
+three independent probabilistic stages:
+
+    groom (1 MB UAF reclaim) -> readSetup (second type confusion)
+    -> fake-object call (JSC SIGSEGV at 0xc) or VM panic from a GC munmap
+       of a corrupted ArrayBuffer pointer
+
+Route A (`run_jit3.html`: patch an uncalled function's JIT code, no fake-object
+call) removes the third stage; the run still died at `A2`, i.e. inside
+readSetup, before the chain was built.  So even with Route A the primitive is
+not one-tap stable: stages 1 and 2 each fail on their own.
