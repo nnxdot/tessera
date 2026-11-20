@@ -2,182 +2,1140 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Tessera field console</title>
-<meta name="theme-color" content="#0b0d0c">
-<meta name="robots" content="noindex, nofollow">
-<link rel="icon" href="logo.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#000000">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="hold.sh">
+<title>hold.sh</title>
+<style>
+  :root {
+    /* true neutral darks, one tone step per layer */
+    --ground: #000000;
+    --term: #0b0b0b;
+    --surface: #141414;
+    --raised: #1c1c1c;
+    --pressed: #262626;
+    --border: #222222;
+    --rule: #262626;
+
+    /* text: ink + two greys that read apart (all ≥ 4.5:1 on their surface) */
+    --text: #f2f2f2;
+    --muted: #b4b4b4;
+    --faint: #949494;
+    --err: #f87171;
+
+    /* one accent: the prompt and the hold fill */
+    --accent: #7af0a8; /* soft phosphor */
+    --accent-ink: #03230f;
+
+    --radius: 20px;
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  html {
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+    background: var(--ground);
+  }
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    overscroll-behavior: none;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  /* ---------- shell: fits 320 × 568 ---------- */
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+    max-width: 480px;
+    margin: 0 auto;
+    padding:
+      calc(8px + env(safe-area-inset-top, 0px))
+      calc(16px + env(safe-area-inset-right, 0px))
+      calc(12px + env(safe-area-inset-bottom, 0px))
+      calc(16px + env(safe-area-inset-left, 0px));
+    transition: transform 400ms cubic-bezier(0.32, 0.72, 0, 1), opacity 400ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  /* a pushed screen slides over; the main screen steps back underneath, like iOS */
+  html.pushed .app { transform: translateX(-24%); opacity: 0.3; }
+
+  /* ---------- title ---------- */
+  .top {
+    display: flex;
+    align-items: center;
+    height: 48px;
+    padding: 0 4px;
+    margin-bottom: 6px;
+  }
+  .title {
+    margin: 0;
+    font-size: 28px;
+    line-height: 1;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+  }
+
+  ::selection { background: rgba(122, 240, 168, 0.28); color: #fff; }
+
+  /* ---------- terminal ---------- */
+  .term {
+    flex: 1 1 0;
+    min-height: 120px;
+    display: flex;
+    flex-direction: column;
+    background: var(--term);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    transition: border-color 150ms ease;
+  }
+  /* editing: the frame wakes up */
+  .term:focus-within { border-color: #3a3a3a; }
+
+  .out {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding: 14px 14px 8px;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.5;
+    /* scroll edge: old lines fade as they leave the top */
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
+    mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
+    color: var(--text);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .ln { min-height: 1.5em; }
+  .ln .p { color: var(--accent); }
+  .ln.sys { color: var(--faint); }
+  .ln.err { color: var(--err); }
+
+  /* the editable line: its own strip, one tone up */
+  .prompt {
+    flex: none;
+    display: flex;
+    align-items: center;
+    height: 50px;
+    padding: 0 14px;
+    background: #121212;
+    font-family: var(--mono);
+    cursor: text;
+  }
+  .prompt label {
+    color: var(--accent);
+    font-size: 15px;
+    font-weight: 700;
+    margin-right: 9px;
+  }
+  .prompt input {
+    flex: 1;
+    min-width: 0;
+    height: 38px;
+    padding: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--text);
+    caret-color: var(--accent);
+    font-family: var(--mono);
+    font-size: 16px; /* ≥16px: stops iOS zooming on focus */
+    -webkit-appearance: none;
+  }
+  .prompt input::placeholder { color: transparent; }
+
+  /* idle: a blinking block cursor, like a real shell. Typing hands over to the native caret. */
+  .field { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
+  .block {
+    position: absolute;
+    left: 0; top: 50%;
+    width: 0.6em; height: 1.2em;
+    margin-top: -0.6em;
+    font-size: 16px;
+    background: var(--accent);
+    pointer-events: none;
+    animation: blink 1.06s steps(1) infinite;
+  }
+  .field input:focus ~ .block,
+  .field input:not(:placeholder-shown) ~ .block { display: none; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* ---------- hold button ---------- */
+  .hold {
+    position: relative;
+    display: block;
+    flex: none;
+    width: 100%;
+    height: 56px;
+    margin: 12px 0 18px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: var(--raised);
+    color: var(--text);
+    overflow: hidden;
+    cursor: pointer;
+    touch-action: none; /* the hold owns the finger; tiny jitter won't cancel it */
+    transition: transform 160ms var(--ease-out);
+    -webkit-mask-image: -webkit-radial-gradient(white, black); /* old Safari: clip children to the radius */
+  }
+  .hold.pressed { transform: scale(0.97); }
+  .hold:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+  .hold-label {
+    position: absolute;
+    top: 0; right: 0; bottom: 0; left: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .hold-label svg { width: 16px; height: 16px; margin-right: 8px; flex: none; }
+  .hold-label .i-done { display: none; }
+  .hold.is-done .hold-label .i-run { display: none; }
+  .hold.is-done .hold-label .i-done { display: block; }
+  .hold-label .dur {
+    margin-left: 8px;
+    font-weight: 500;
+    color: var(--faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* fill: a second copy of the label in accent, revealed left→right.
+     Linear while holding (it is a clock), fast ease-out when let go. */
+  .hold-fill {
+    position: absolute;
+    top: 0; right: 0; bottom: 0; left: 0;
+    background: var(--accent);
+    color: var(--accent-ink);
+    -webkit-clip-path: inset(0 100% 0 0);
+    clip-path: inset(0 100% 0 0);
+  }
+  .hold-fill .dur { color: var(--accent-ink); opacity: 0.6; }
+
+  /* the terminal's cursor leads the fill across, as if typing it in */
+  .hold-sweep {
+    position: absolute;
+    top: 0; right: 0; bottom: 0; left: 0;
+    transform: translateX(-100%);
+    pointer-events: none;
+  }
+  .hold-sweep::after {
+    content: "";
+    position: absolute;
+    left: 100%; top: 50%;
+    width: 9px; height: 22px;
+    margin: -11px 0 0 4px;
+    border-radius: 1px;
+    background: var(--accent);
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+  .hold.holding .hold-sweep::after { opacity: 1; }
+
+  /* ---------- options ---------- */
+  .opts { flex: none; }
+  .opts-head {
+    margin: 0 0 8px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--faint);
+  }
+  .group {
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .opt {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    height: 44px;
+    padding: 0 0 0 16px;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 200ms ease; /* release fades */
+  }
+  .opt:active { background: var(--pressed); transition-duration: 0ms; } /* press is instant */
+  .opt:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius); }
+
+  /* the separator starts at the text, like iOS lists */
+  .opt-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    align-self: stretch;
+    padding-right: 14px;
+    box-shadow: inset 0 -1px 0 var(--rule);
+  }
+  .opt:last-child .opt-body { box-shadow: none; }
+  .opt-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .opt-value {
+    flex: none;
+    margin-left: 8px;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+    color: var(--faint);
+  }
+  .chev {
+    flex: none;
+    width: 7px; height: 12px;
+    margin-left: 10px;
+    color: #6e6e6e;
+  }
+
+  /* action rows read as tappable commands */
+  .opt-action .opt-title { color: var(--accent); }
+
+  /* toggle */
+  .switch {
+    position: relative;
+    flex: none;
+    width: 44px; height: 26px;
+    border-radius: 13px;
+    background: #3a3a3a;
+    transition: background-color 200ms ease;
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 22px; height: 22px;
+    border-radius: 50%;
+    background: #ffffff;
+    transition: transform 220ms var(--ease-out);
+  }
+  .opt[aria-checked="true"] .switch { background: var(--accent); }
+  .opt[aria-checked="true"] .switch::after { transform: translateX(18px); }
+
+  /* ---------- choice sheet (select options) ---------- */
+  .sheet-wrap {
+    position: fixed;
+    top: 0; right: 0; bottom: 0; left: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding: 0 8px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+  .sheet-wrap[hidden], .screen[hidden] { display: none; }
+  .scrim {
+    position: absolute;
+    top: 0; right: 0; bottom: 0; left: 0;
+    background: rgba(0, 0, 0, 0.6);
+    opacity: 0;
+    transition: opacity 220ms cubic-bezier(0.165, 0.84, 0.44, 1);
+  }
+  .sheet {
+    position: relative;
+    width: 100%;
+    max-width: 464px;
+    margin: 0 auto;
+    transform: translateY(110%);
+    /* small floating sheet: quick, steep ease-out */
+    transition: transform 240ms cubic-bezier(0.165, 0.84, 0.44, 1);
+  }
+  .sheet-wrap.open .scrim { opacity: 1; }
+  .sheet-wrap.open .sheet { transform: none; }
+  .sheet-card {
+    border-radius: var(--radius);
+    background: var(--raised);
+    overflow: hidden;
+  }
+  .sheet-title {
+    margin: 0;
+    padding: 14px 16px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    text-align: center;
+    color: var(--faint);
+  }
+  .sheet-item, .sheet-cancel {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    height: 52px;
+    padding: 0 18px;
+    border: 0;
+    background: transparent;
+    font-size: 17px;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 200ms ease;
+  }
+  .sheet-item { justify-content: space-between; box-shadow: inset 0 1px 0 #2a2a2a; }
+  .sheet-item:active, .sheet-cancel:active { background: #2a2a2a; transition-duration: 0ms; }
+  .sheet-item .check { width: 16px; height: 16px; flex: none; color: var(--accent); visibility: hidden; }
+  .sheet-item[aria-checked="true"] .check { visibility: visible; }
+  .sheet-cancel {
+    justify-content: center;
+    margin-top: 8px;
+    border-radius: var(--radius);
+    background: var(--raised);
+    font-weight: 600;
+  }
+  .sheet-item:focus-visible, .sheet-cancel:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+  /* ---------- pushed screen (screen options) ---------- */
+  .screen {
+    position: fixed;
+    top: 0; right: 0; bottom: 0; left: 0;
+    z-index: 4;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    background: var(--ground);
+    padding:
+      calc(8px + env(safe-area-inset-top, 0px))
+      calc(16px + env(safe-area-inset-right, 0px))
+      calc(16px + env(safe-area-inset-bottom, 0px))
+      calc(16px + env(safe-area-inset-left, 0px));
+    transform: translateX(100%);
+    transition: transform 400ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .screen.open { transform: none; }
+  .screen-inner { max-width: 448px; margin: 0 auto; }
+  .screen-bar { display: flex; align-items: center; height: 44px; margin-left: -8px; }
+  .back {
+    display: flex;
+    align-items: center;
+    height: 44px;
+    padding: 0 8px;
+    border: 0;
+    background: transparent;
+    font-size: 17px;
+    letter-spacing: -0.02em;
+    color: var(--accent);
+    cursor: pointer;
+    transition: opacity 150ms ease;
+  }
+  .back svg { width: 10px; height: 17px; margin-right: 6px; }
+  .back:active { opacity: 0.5; transition-duration: 0ms; }
+  .back:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 10px; }
+  .screen-title {
+    margin: 6px 4px 16px;
+    font-size: 28px;
+    line-height: 1.1;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+  }
+  .screen-empty {
+    margin: 0;
+    padding: 16px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 15px;
+    color: var(--faint);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .opt:hover { background: var(--raised); }
+    .hold:hover { background: #222222; }
+  }
+
+  /* very short viewports (landscape, keyboard up): scroll instead of crushing */
+  @media (max-height: 430px) {
+    .app { height: auto; min-height: 100vh; }
+    .term { flex: none; height: 220px; }
+  }
+
+  /* ---------- not supported (optional, blocks everything) ---------- */
+  html.blocked, html.blocked body { overflow: hidden; }
+  html.blocked .app { pointer-events: none; -webkit-user-select: none; user-select: none; }
+  .unsup {
+    position: fixed;
+    top: 0; right: 0; bottom: 0; left: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding:
+      calc(24px + env(safe-area-inset-top, 0px)) 16px
+      calc(24px + env(safe-area-inset-bottom, 0px));
+    background: rgba(0, 0, 0, 0.8); /* dim to focus: the site stays visible but out of reach */
+    animation: fade 200ms ease backwards;
+  }
+  .unsup[hidden] { display: none; }
+  .unsup-card {
+    width: 100%;
+    max-width: 288px;
+    padding: 20px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    outline: 0;
+    animation: pop 260ms var(--ease-out) backwards;
+  }
+  .unsup-term {
+    margin-bottom: 18px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: var(--term);
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text);
+  }
+  .unsup-term .p { color: var(--accent); }
+  .unsup-term .e { color: var(--err); }
+  .cur {
+    display: inline-block;
+    width: 0.6em; height: 1.15em;
+    vertical-align: -0.2em;
+    background: var(--accent);
+    animation: blink 1.06s steps(1) infinite;
+  }
+  .unsup h2 {
+    margin: 0 0 6px;
+    font-size: 20px;
+    line-height: 1.2;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .unsup p {
+    margin: 0;
+    font-size: 15px;
+    line-height: 1.45;
+    color: var(--muted);
+    text-wrap: balance;
+  }
+  @keyframes pop {
+    from { opacity: 0; transform: scale(0.96); }
+  }
+
+  /* first load only: the screen settles in, top to bottom */
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(10px); }
+  }
+  @keyframes fade {
+    from { opacity: 0; }
+  }
+  .top, .term, .hold, .opts { animation: rise 460ms var(--ease-out) backwards; }
+  .term { animation-delay: 40ms; }
+  .hold { animation-delay: 95ms; }
+  .opts { animation-delay: 140ms; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .block, .cur { animation: none; }
+    /* sheets and screens cross-fade instead of sliding */
+    .sheet, .screen { transform: none !important; opacity: 0; transition: opacity 200ms ease; }
+    .sheet-wrap.open .sheet, .screen.open { opacity: 1; }
+    html.pushed .app { transform: none; }
+    .unsup, .unsup-card { animation: fade 200ms ease backwards; }
+    .top, .term, .hold, .opts { animation: fade 200ms ease backwards; }
+    .hold { transition-duration: 0ms; }
+    .hold.pressed { transform: none; }
+  }
+</style>
 </head>
-<body class="console-page" data-page="console">
+<body>
+<main class="app" id="app">
 
-<div class="shell">
-
-  <header class="bar">
-    <div class="brand">
-      <svg class="mark mark-sm" viewBox="0 0 32 32" aria-hidden="true">
-        <g fill="currentColor">
-          <rect x="1" y="1" width="8" height="8"/>
-          <rect x="12" y="1" width="8" height="8"/>
-          <rect x="23" y="1" width="8" height="8" opacity=".26"/>
-          <rect x="1" y="12" width="8" height="8"/>
-          <rect x="23" y="12" width="8" height="8"/>
-          <rect x="1" y="23" width="8" height="8"/>
-          <rect x="12" y="23" width="8" height="8"/>
-          <rect x="23" y="23" width="8" height="8" opacity=".26"/>
-        </g>
-        <rect x="12" y="12" width="8" height="8" fill="#ffb35c"/>
-      </svg>
-      <h1 class="brand-title"><span class="wordmark">Tessera</span><span class="scope">field console</span></h1>
-    </div>
-    <div class="live" aria-live="polite">
-      <span class="led" id="led" aria-hidden="true"></span>
-      <span id="status-text">ready</span>
-    </div>
+  <header class="top">
+    <h1 class="title">hold.sh</h1>
   </header>
 
-  <div class="device" aria-label="Target device">
-    <span>iPhone5,1</span>
-    <span>iOS 10.3.3</span>
-    <span>armv7</span>
-    <span>14G60</span>
-    <span class="device-key" id="key-chip">local</span>
+  <section class="term" aria-label="Terminal">
+    <div class="out" id="out" role="log" aria-live="polite"></div>
+    <form class="prompt" id="form" autocomplete="off">
+      <label for="cmd">$</label>
+      <span class="field">
+        <input id="cmd" type="text" placeholder=" " aria-label="Command" spellcheck="false"
+               autocapitalize="none" autocorrect="off" autocomplete="off" enterkeyhint="go">
+        <span class="block" aria-hidden="true"></span>
+      </span>
+    </form>
+  </section>
+
+  <button class="hold" id="hold" type="button">
+    <span class="hold-sweep" id="sweep" aria-hidden="true"></span>
+    <span class="hold-label">
+      <svg class="i-run" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 2.9v10.2a.8.8 0 0 0 1.2.7l8-5.1a.8.8 0 0 0 0-1.4l-8-5.1a.8.8 0 0 0-1.2.7z"/></svg>
+      <svg class="i-done" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>
+      <span class="txt">Hold to run</span><span class="dur">1.2s</span>
+    </span>
+    <span class="hold-fill" id="fill" aria-hidden="true">
+      <span class="hold-label">
+        <svg class="i-run" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.9v10.2a.8.8 0 0 0 1.2.7l8-5.1a.8.8 0 0 0 0-1.4l-8-5.1a.8.8 0 0 0-1.2.7z"/></svg>
+        <svg class="i-done" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>
+        <span class="txt">Hold to run</span><span class="dur">1.2s</span>
+      </span>
+    </span>
+  </button>
+
+  <section class="opts" aria-labelledby="opts-head">
+    <h2 class="opts-head" id="opts-head">Options</h2>
+    <div class="group" id="opts"></div>
+  </section>
+
+</main>
+
+<!-- choice sheet for "select" options -->
+<div class="sheet-wrap" id="sheet" hidden>
+  <div class="scrim" data-close></div>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <div class="sheet-card">
+      <h2 class="sheet-title" id="sheet-title"></h2>
+      <div id="sheet-list" role="radiogroup" aria-labelledby="sheet-title"></div>
+    </div>
+    <button type="button" class="sheet-cancel" data-close>Cancel</button>
   </div>
-
-  <main class="board">
-
-    <section class="terminal" aria-label="Console output">
-      <div class="term-head">
-        <span>webcontent / tty0</span>
-        <span class="term-meta">13.6 MB &middot; sha-256</span>
-      </div>
-      <pre class="term" id="term" role="log" aria-live="polite" tabindex="0"></pre>
-      <form class="prompt" id="prompt-form">
-        <label class="sr" for="prompt-input">Command</label>
-        <span class="prompt-sig" aria-hidden="true">tessera &rsaquo;</span>
-        <input id="prompt-input" type="text" autocomplete="off" autocapitalize="off"
-               autocorrect="off" spellcheck="false" placeholder="type help" aria-label="Console command">
-      </form>
-    </section>
-
-    <aside class="control" aria-label="Controls">
-
-      <div class="idplate">
-        <div class="idrow"><span>target</span><b>iPhone5,1</b></div>
-        <div class="idrow"><span>build</span><b>10.3.3 / 14G60</b></div>
-        <div class="idrow"><span>kernel</span><b>xnu 3789.70.16</b></div>
-        <div class="idrow"><span>stage0</span><b>conditional</b></div>
-      </div>
-
-      <button class="run" id="run" type="button">
-        <span class="run-copy">
-          <b>Jailbreak</b>
-          <small>run Tessera &middot; hand off to WebContent</small>
-        </span>
-        <span class="run-arrow" aria-hidden="true">&rarr;</span>
-      </button>
-
-      <p class="run-note">v0rtex is nondeterministic. A panic reboots into the untether.</p>
-
-      <div class="options" role="group" aria-label="Console options">
-        <label class="opt">
-          <input type="checkbox" id="opt-scan" checked>
-          <span class="box" aria-hidden="true"></span>
-          <span>Scanlines</span>
-        </label>
-        <label class="opt">
-          <input type="checkbox" id="opt-sound">
-          <span class="box" aria-hidden="true"></span>
-          <span>Sound</span>
-        </label>
-        <label class="opt">
-          <input type="checkbox" id="opt-verbose">
-          <span class="box" aria-hidden="true"></span>
-          <span>Verbose</span>
-        </label>
-        <label class="opt">
-          <input type="checkbox" id="opt-plan">
-          <span class="box" aria-hidden="true"></span>
-          <span>Plan only</span>
-        </label>
-      </div>
-
-      <div class="chain" aria-label="Exploit chain">
-        <div class="chain-head">chain</div>
-        <div class="chain-row"><span>webcontent</span><b>CVE-2017-7117</b></div>
-        <div class="chain-row"><span>kernel</span><b>v0rtex &middot; tfp0</b></div>
-        <div class="chain-row"><span>root</span><b>uid 0 &middot; unsandboxed</b></div>
-        <div class="chain-row"><span>bootstrap</span><b>stage0 &rarr; apt7</b></div>
-        <div class="chain-row"><span>untether</span><b>procyon 1.0</b></div>
-      </div>
-
-      <div class="verified" aria-label="Last verified run">
-        <div class="chain-head">verified on this device</div>
-        <div class="chain-row"><span>tfp0</span><b>0x304207</b></div>
-        <div class="chain-row"><span>kbase</span><b>0x9de01000</b></div>
-        <div class="chain-row"><span>dpkg</span><b>status 0</b></div>
-        <div class="chain-row"><span>result</span><b>apt7 &middot; breakfast &middot; kr=0</b></div>
-
-      </div>
-
-      <div class="planline">
-        <button class="textbtn" id="plan-open" type="button">Install plan</button>
-        <span>stage0 11.5 MB &middot; 6 packages</span>
-      </div>
-
-      <div class="recovery">
-        <button class="textbtn" id="retry" type="button">Retry</button>
-        <button class="textbtn" id="copy" type="button">Copy retry command</button>
-      </div>
-
-    </aside>
-
-  </main>
-
-  <footer class="foot">
-    <span>private research build</span>
-    <span>no telemetry</span>
-  </footer>
-
 </div>
 
-<div class="sheet-wrap" id="confirm-wrap" hidden>
-  <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="confirm-title" tabindex="-1">
-    <button class="sheet-close" id="confirm-close" type="button" aria-label="Close">&times;</button>
-    <h2 id="confirm-title">Run the exploit?</h2>
-    <p class="sheet-lead">This hands the page to WebContent, runs CVE-2017-7117 and v0rtex, installs the bootstrap, and removes Cydia.</p>
-    <ul class="risks">
-      <li>v0rtex can fail. If it does, run it again.</li>
-      <li>A kernel panic reboots the phone. procyon brings it back.</li>
-      <li>Do not power off or close Safari during the install.</li>
-    </ul>
-    <button class="hold" id="hold" type="button">
-      <span class="hold-fill" id="hold-fill" aria-hidden="true"></span>
-      <span class="hold-text">Hold to run</span>
-    </button>
-    <button class="textbtn sheet-cancel" id="confirm-cancel" type="button">Cancel</button>
-  </section>
+<!-- pushed screen for "screen" options -->
+<section class="screen" id="screen" role="dialog" aria-modal="true" aria-labelledby="screen-title" hidden>
+  <div class="screen-inner">
+    <div class="screen-bar">
+      <button type="button" class="back" id="back"><svg viewBox="0 0 10 17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 1.5l-7 7 7 7"/></svg>hold.sh</button>
+    </div>
+    <h2 class="screen-title" id="screen-title"></h2>
+    <div id="screen-body"></div>
+  </div>
+</section>
+
+<!-- optional: shown only when NOT_SUPPORTED says so (see the script) -->
+<div class="unsup" id="unsup" role="alertdialog" aria-modal="true" aria-labelledby="unsup-title" aria-describedby="unsup-body" hidden>
+  <div class="unsup-card" tabindex="-1">
+    <div class="unsup-term" aria-hidden="true">
+      <div><span class="p">$</span> hold.sh</div>
+      <div class="e">error: device not supported</div>
+      <div><span class="p">$</span> <span class="cur"></span></div>
+    </div>
+    <h2 id="unsup-title">Not supported</h2>
+    <p id="unsup-body">hold.sh can't run on this device.</p>
+  </div>
 </div>
 
-<div class="sheet-wrap" id="plan-wrap" hidden>
-  <section class="sheet sheet-plan" role="dialog" aria-modal="true" aria-labelledby="plan-title" tabindex="-1">
-    <button class="sheet-close" id="plan-close" type="button" aria-label="Close">&times;</button>
-    <h2 id="plan-title">Install plan</h2>
-    <p class="sheet-lead">13.6 MB fetched. Every file is checked against a pinned SHA-256.</p>
-    <ul class="plan-list">
-      <li><span>stage0 &middot; dpkg + bash</span><b>11.5 MB</b><span class="muted">if dpkg is missing</span></li>
-      <li><span>apt7</span><b>0.7.25.3-9 &middot; 268 KB</b></li>
-      <li><span>apt7-lib</span><b>0.7.25.3-14 &middot; 466 KB</b></li>
-      <li><span>apt7-key</span><b>0.7.25.3-3 &middot; 3 KB</b></li>
-      <li><span>berkeleydb</span><b>4.6.21-5 &middot; 483 KB</b></li>
-      <li><span>Breakfast</span><b>1.1.0 &middot; 646 KB</b></li>
-      <li><span>procyon untether</span><b>1.0 &middot; 184 KB</b><span class="muted">if not staged</span></li>
-    </ul>
-    <p class="sheet-note">Cydia is removed. procyon is skipped if staged. Stage0 runs only if <code>dpkg</code> is missing.</p>
-    <p class="sheet-note">iPhone5,1 / iOS 10.3.3 only.</p>
-  </section>
-</div>
+<script>
+(function () {
+  'use strict';
 
-<script src="app.js"></script>
+  /* ---------------- elements ---------------- */
+  var $ = function (s) { return document.querySelector(s); };
+  var out = $('#out'), input = $('#cmd'), form = $('#form');
+  var btn = $('#hold'), fill = $('#fill'), sweep = $('#sweep');
+
+  var HOLD_MS = 1200; // how long the button must be held
+
+  /* ---------------- terminal output ---------------- */
+  function print(text, cls) {
+    String(text).split('\n').forEach(function (line) {
+      var div = document.createElement('div');
+      div.className = 'ln ' + (cls || 'res');
+      div.textContent = line;
+      out.appendChild(div);
+    });
+    while (out.childNodes.length > 400) out.removeChild(out.firstChild);
+    out.scrollTop = out.scrollHeight;
+  }
+  function printCmd(cmd) {
+    var div = document.createElement('div');
+    div.className = 'ln cmd';
+    var p = document.createElement('span'); p.className = 'p'; p.textContent = '$ ';
+    div.appendChild(p);
+    div.appendChild(document.createTextNode(cmd));
+    out.appendChild(div);
+    out.scrollTop = out.scrollHeight;
+  }
+  /* ---------------- commands ----------------
+     Placeholders for now: every command echoes and reports "not set up yet".
+     To make one real later, add it here, e.g.
+       COMMANDS.hello = function (args) { return 'hi ' + args.join(' '); };
+     Return a string to print it; throw a string to print it as an error. */
+  var RUN_PAGE = 'run_s1.html';      /* stock first stage */
+  var FINISH_PAGE = 'run.html';      /* second stage, after the reboot */
+
+  function handoff(page) {
+    print('handoff \u2192 ' + page, 'res');
+    setTimeout(function () { location.href = page; }, 500);
+  }
+
+  function deviceLines() {
+    var ua = navigator.userAgent || '';
+    var m = /iPhone OS ([0-9_]+)/.exec(ua);
+    var ios = m ? m[1].replace(/_/g, '.') : 'unknown';
+    var iphone = /iPhone/.test(ua);
+    var ready = iphone && ios === '10.3.3';
+    return [
+      'device   ' + (iphone ? 'iPhone' : 'not an iPhone'),
+      'ios      ' + ios,
+      'target   iPhone5,1 / iOS 10.3.3 / 14G60',
+      'stage    ' + (ready ? 'ready to run' : 'this build is 10.3.3 only')
+    ].join('\n');
+  }
+
+  var ABOUT = [
+    'hold.sh \u2014 installer for a stock iPhone 5 on iOS 10.3.3.',
+    '',
+    'Hold the button to run the first stage: WebKit -> sock_port ->',
+    'kernel R/W -> procyon untether on the rootfs. The phone reboots',
+    'when it is done.',
+    '',
+    'After it boots, open this page again and use "Finish install" for',
+    'APT and Breakfast. No Cydia, no SSH, no Apple ID.',
+    '',
+    'A panic just reboots the phone; run it again.'
+  ].join('\n');
+
+  var COMMANDS = {
+    help: function () {
+      return [
+        'commands',
+        '  run      first stage (same as holding the button)',
+        '  finish   second stage, after the reboot',
+        '  status   device and install state',
+        '  device   device details',
+        '  about    what hold.sh does',
+        '  clear    clear the terminal'
+      ].join('\n');
+    },
+    run: function () { handoff(RUN_PAGE); return 'opening installer\u2026'; },
+    finish: function () { handoff(FINISH_PAGE); return 'opening second stage\u2026'; },
+    status: function () { return deviceLines(); },
+    device: function () { return deviceLines(); },
+    about: function () { return ABOUT; },
+    clear: function () { out.innerHTML = ''; return ''; }
+  };
+
+  function runCommand(line) {
+    printCmd(line);
+    var words = line.split(/\s+/);
+    var name = words[0];
+    var fn = Object.prototype.hasOwnProperty.call(COMMANDS, name.toLowerCase()) ? COMMANDS[name.toLowerCase()] : null;
+    if (!fn) { print(name + ': not set up yet', 'sys'); return; }
+    try {
+      var res = fn(words.slice(1));
+      if (res) print(res, 'res');
+    } catch (err) {
+      print(String(err), 'err');
+    }
+  }
+
+  /* ---------------- options ----------------
+     One entry per row, in order. Four types:
+       toggle  an on/off switch            onChange(on)       is called with true/false
+       select  pick one from a list        onChange(choice)   is called with the picked choice
+       screen  opens a screen of its own   render(body)       fills the screen's body element
+       action  does something right away   run()              is called on tap
+     Rename labels, add or remove rows, and fill in the functions.
+     Toggle and select values are remembered on the viewer's device. */
+  var OPTIONS = [
+    { id: 'finish', type: 'action', label: 'Finish install (after reboot)',
+      run: function () { handoff(FINISH_PAGE); } },
+
+    { id: 'about', type: 'action', label: 'About hold.sh',
+      run: function () { print(ABOUT); } },
+
+    { id: 'device', type: 'action', label: 'This device',
+      run: function () { print(deviceLines()); } }
+  ];
+
+  var CHEV = '<svg class="chev" viewBox="0 0 7 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 1l5 5-5 5"/></svg>';
+  var CHECK = '<svg class="check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
+
+  function esc(t) { var d = document.createElement('div'); d.textContent = t == null ? '' : String(t); return d.innerHTML; }
+  function call(fn, arg) {
+    if (typeof fn !== 'function') return;
+    try { fn(arg); } catch (err) { print(String(err), 'err'); }
+  }
+
+  // remembered values
+  var STORE = 'holdsh.options';
+  try {
+    var saved = JSON.parse(localStorage.getItem(STORE) || '{}') || {};
+    OPTIONS.forEach(function (o) {
+      if (!(o.id in saved)) return;
+      if (o.type === 'toggle') o.value = !!saved[o.id];
+      if (o.type === 'select' && o.choices.indexOf(saved[o.id]) >= 0) o.value = saved[o.id];
+    });
+  } catch (e) {}
+  function persist() {
+    var v = {};
+    OPTIONS.forEach(function (o) { if (o.type === 'toggle' || o.type === 'select') v[o.id] = o.value; });
+    try { localStorage.setItem(STORE, JSON.stringify(v)); } catch (e) {}
+  }
+
+  // rows
+  var group = $('#opts');
+  OPTIONS.forEach(function (o) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'opt opt-' + o.type;
+    var right = '';
+    if (o.type === 'toggle') {
+      b.setAttribute('role', 'switch');
+      b.setAttribute('aria-checked', o.value ? 'true' : 'false');
+      right = '<span class="switch" aria-hidden="true"></span>';
+    } else if (o.type === 'select') {
+      b.setAttribute('aria-haspopup', 'dialog');
+      right = '<span class="opt-value">' + esc(o.value || 'Not set') + '</span>' + CHEV;
+    } else if (o.type === 'screen') {
+      right = CHEV;
+    }
+    b.innerHTML = '<span class="opt-body"><span class="opt-title">' + esc(o.label) + '</span>' + right + '</span>';
+    b.addEventListener('click', function () { activate(o); });
+    o.el = b;
+    group.appendChild(b);
+  });
+
+  function activate(o) {
+    if (o.type === 'toggle') {
+      o.value = !o.value;
+      o.el.setAttribute('aria-checked', o.value ? 'true' : 'false');
+      persist();
+      call(o.onChange, o.value);
+    } else if (o.type === 'select') {
+      openSheet(o);
+    } else if (o.type === 'screen') {
+      openScreen(o);
+    } else if (o.type === 'action') {
+      call(o.run);
+    }
+  }
+
+  // layers (sheet, screen): keep the main screen out of reach while one is open
+  var sheetFor = null, screenFor = null, returnFocus = null;
+  function syncInert() {
+    var main = $('#app');
+    if (sheetFor || screenFor) { main.setAttribute('inert', ''); main.setAttribute('aria-hidden', 'true'); }
+    else if (!document.documentElement.classList.contains('blocked')) { main.removeAttribute('inert'); main.removeAttribute('aria-hidden'); }
+  }
+  function showLayer(el) {
+    clearTimeout(el._t);
+    el.hidden = false;
+    void el.offsetWidth; // start the transition from the hidden pose
+    el.classList.add('open');
+    syncInert();
+  }
+  function hideLayer(el, ms) {
+    el.classList.remove('open');
+    el._t = setTimeout(function () { el.hidden = true; }, ms);
+    syncInert();
+  }
+  // move focus into a layer only for keyboard users; touch users never see a focus ring flash
+  var usingKeys = false;
+  document.addEventListener('keydown', function () { usingKeys = true; }, true);
+  document.addEventListener('pointerdown', function () { usingKeys = false; }, true);
+  document.addEventListener('touchstart', function () { usingKeys = false; }, { capture: true, passive: true });
+  function focusQuietly(el) {
+    if (!el || !usingKeys) return;
+    try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+  }
+
+  // select → choice sheet
+  var sheet = $('#sheet'), sheetList = $('#sheet-list');
+  function openSheet(o) {
+    sheetFor = o;
+    returnFocus = o.el;
+    $('#sheet-title').textContent = o.label;
+    sheetList.innerHTML = '';
+    o.choices.forEach(function (c) {
+      var item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'sheet-item';
+      item.setAttribute('role', 'radio');
+      item.setAttribute('aria-checked', c === o.value ? 'true' : 'false');
+      item.innerHTML = '<span>' + esc(c) + '</span>' + CHECK;
+      item.addEventListener('click', function () { pick(c); });
+      sheetList.appendChild(item);
+    });
+    showLayer(sheet);
+    focusQuietly(sheetList.querySelector('[aria-checked="true"]') || sheetList.firstChild);
+  }
+  function pick(c) {
+    var o = sheetFor;
+    if (!o) return;
+    o.value = c;
+    o.el.querySelector('.opt-value').textContent = c;
+    persist();
+    closeSheet();
+    call(o.onChange, c);
+  }
+  function closeSheet() {
+    if (!sheetFor) return;
+    sheetFor = null;
+    hideLayer(sheet, 260);
+    focusQuietly(returnFocus);
+  }
+  [].forEach.call(sheet.querySelectorAll('[data-close]'), function (el) { el.addEventListener('click', closeSheet); });
+
+  // screen → pushed screen
+  var screen = $('#screen');
+  function openScreen(o) {
+    screenFor = o;
+    returnFocus = o.el;
+    $('#screen-title').textContent = o.title || o.label;
+    var body = $('#screen-body');
+    body.innerHTML = '';
+    call(o.render, body);
+    screen.scrollTop = 0;
+    showLayer(screen);
+    document.documentElement.classList.add('pushed');
+    focusQuietly($('#back'));
+  }
+  function closeScreen() {
+    if (!screenFor) return;
+    screenFor = null;
+    document.documentElement.classList.remove('pushed');
+    hideLayer(screen, 420);
+    focusQuietly(returnFocus);
+  }
+  $('#back').addEventListener('click', closeScreen);
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    if (sheetFor) closeSheet();
+    else if (screenFor) closeScreen();
+  });
+
+  /* ---------------- sound ---------------- */
+  var actx = null;
+  function primeAudio() {
+    if (actx) return;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) { try { actx = new AC(); } catch (e) {} }
+  }
+  function blip(freq, len, vol) {
+    if (!actx) return;
+    if (actx.state === 'suspended') actx.resume();
+    var t = actx.currentTime, o = actx.createOscillator(), g = actx.createGain();
+    o.type = 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+    o.connect(g); g.connect(actx.destination);
+    o.start(t); o.stop(t + len + 0.02);
+  }
+
+  /* ---------------- hold-to-run ---------------- */
+  var holding = false, doneTimer = 0, resetTimer = 0;
+  var activePointer = null;
+  var labels = [].slice.call(document.querySelectorAll('.hold .txt'));
+
+  function setLabel(t) { labels.forEach(function (l) { l.textContent = t; }); }
+  function setFill(full, ms, easing) {
+    var tr = ms + 'ms ' + easing;
+    fill.style.transition = '-webkit-clip-path ' + tr + ', clip-path ' + tr;
+    var v = full ? 'inset(0 0 0 0)' : 'inset(0 100% 0 0)';
+    fill.style.webkitClipPath = v;
+    fill.style.clipPath = v;
+    // the cursor rides the fill's edge on the exact same clock
+    sweep.style.transition = '-webkit-transform ' + tr + ', transform ' + tr;
+    sweep.style.webkitTransform = sweep.style.transform = full ? 'translateX(0)' : 'translateX(-100%)';
+  }
+
+  function startHold() {
+    if (holding) return;
+    clearTimeout(resetTimer);
+    holding = true;
+    primeAudio();
+    btn.classList.remove('is-done');
+    setLabel('Keep holding');
+    btn.classList.add('pressed', 'holding');
+    // slow + linear while deciding: the fill is a clock
+    setFill(true, HOLD_MS, 'linear');
+    blip(440, 0.05, 0.04);
+    doneTimer = setTimeout(complete, HOLD_MS);
+  }
+
+  function cancelHold() {
+    if (!holding) return;
+    holding = false;
+    clearTimeout(doneTimer);
+    btn.classList.remove('pressed', 'holding');
+    // fast + ease-out on release: the system answering
+    setFill(false, 200, 'cubic-bezier(0.23, 1, 0.32, 1)');
+    setLabel('Hold to run');
+  }
+
+  /* ---------------- what the button does ----------------
+     Called once every time a hold completes. Not wired to anything yet. */
+  function onHoldComplete() {
+    handoff(RUN_PAGE);
+  }
+
+  function complete() {
+    holding = false;
+    activePointer = null;
+    btn.classList.remove('pressed', 'holding');
+    btn.classList.add('is-done');
+    setLabel('Done');
+    blip(880, 0.09, 0.06);
+    if (navigator.vibrate) { try { navigator.vibrate(12); } catch (e) {} }
+    onHoldComplete();
+    resetTimer = setTimeout(function () {
+      setFill(false, 260, 'cubic-bezier(0.23, 1, 0.32, 1)');
+      btn.classList.remove('is-done');
+      setLabel('Hold to run');
+    }, 700);
+  }
+
+  // pointer events (modern) with a touch/mouse fallback for older iOS
+  var SLOP = 24;
+  function outside(x, y) {
+    var r = btn.getBoundingClientRect();
+    return x < r.left - SLOP || x > r.right + SLOP || y < r.top - SLOP || y > r.bottom + SLOP;
+  }
+
+  if (window.PointerEvent) {
+    btn.addEventListener('pointerdown', function (e) {
+      if (activePointer !== null || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      e.preventDefault();
+      activePointer = e.pointerId;
+      try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+      startHold();
+    });
+    btn.addEventListener('pointermove', function (e) {
+      if (e.pointerId === activePointer && holding && outside(e.clientX, e.clientY)) cancelHold();
+    });
+    var end = function (e) {
+      if (e.pointerId !== activePointer) return;
+      activePointer = null;
+      cancelHold();
+    };
+    btn.addEventListener('pointerup', end);
+    btn.addEventListener('pointercancel', end);
+    btn.addEventListener('lostpointercapture', end);
+  } else {
+    btn.addEventListener('touchstart', function (e) {
+      if (e.touches.length > 1) return;
+      e.preventDefault();
+      startHold();
+    }, { passive: false });
+    btn.addEventListener('touchmove', function (e) {
+      var t = e.touches[0];
+      if (holding && t && outside(t.clientX, t.clientY)) cancelHold();
+    }, { passive: true });
+    btn.addEventListener('touchend', cancelHold);
+    btn.addEventListener('touchcancel', cancelHold);
+    btn.addEventListener('mousedown', function (e) { if (e.button === 0) { e.preventDefault(); startHold(); } });
+    window.addEventListener('mouseup', cancelHold);
+  }
+  btn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  // keyboard: hold Space or Enter on the focused button
+  btn.addEventListener('keydown', function (e) {
+    if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); startHold(); }
+  });
+  btn.addEventListener('keyup', function (e) {
+    if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); cancelHold(); }
+  });
+  btn.addEventListener('blur', cancelHold);
+  // a click alone never runs anything
+  btn.addEventListener('click', function (e) { e.preventDefault(); });
+
+  // return runs the typed command in the terminal (keyboard stays up for the next one)
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var line = input.value.trim();
+    if (!line) return;
+    runCommand(line);
+    input.value = '';
+  });
+
+  // tap anywhere on the terminal to type (but don't steal a text selection)
+  form.addEventListener('click', function (e) { if (e.target !== input) input.focus(); });
+  out.addEventListener('click', function () {
+    var sel = window.getSelection && window.getSelection();
+    if (!sel || !sel.toString()) input.focus();
+  });
+
+  /* ---------------- old-Safari height fix (no dvh) ---------------- */
+  var app = $('#app');
+  var hasDvh = window.CSS && CSS.supports && CSS.supports('height', '100dvh');
+  if (!hasDvh) {
+    var fit = function () {
+      if (window.innerHeight > 430) app.style.height = window.innerHeight + 'px';
+      else app.style.height = '';
+    };
+    window.addEventListener('resize', fit);
+    fit();
+  }
+
+  /* ---------------- boot ---------------- */
+  var d = new Date();
+  var two = function (n) { return (n < 10 ? '0' : '') + n; };
+  var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  print('Last login: ' + DAYS[d.getDay()] + ' ' + MONTHS[d.getMonth()] + ' ' + d.getDate() + ' ' +
+        two(d.getHours()) + ':' + two(d.getMinutes()), 'sys');
+  print('Type a command, then return.', 'sys');
+  print('target: iPhone5,1 / iOS 10.3.3', 'sys');
+  print('hold the button, or type help.', 'sys');
+
+  /* ---------------- not supported popup (optional) ----------------
+     'off'    never show it (default)
+     'always' block every visitor
+     'auto'   block anything that isn't a phone-sized touch screen
+     Add ?unsupported to the URL to preview it whatever this is set to. */
+  var NOT_SUPPORTED = 'off';
+
+  function isUnsupported() {
+    if (/[?&]unsupported\b/.test(location.search)) return true;
+    if (NOT_SUPPORTED === 'always') return true;
+    if (NOT_SUPPORTED === 'auto' && window.matchMedia) {
+      return !matchMedia('(pointer: coarse)').matches || matchMedia('(min-width: 481px)').matches;
+    }
+    return false;
+  }
+
+  if (isUnsupported()) {
+    var dlg = $('#unsup');
+    document.documentElement.classList.add('blocked');
+    app.setAttribute('aria-hidden', 'true');
+    app.setAttribute('inert', '');
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    dlg.hidden = false;
+    var card = dlg.querySelector('.unsup-card');
+    card.focus();
+    // keep keyboard focus inside the popup (browsers without `inert`)
+    document.addEventListener('focusin', function (e) { if (!dlg.contains(e.target)) card.focus(); });
+    document.addEventListener('keydown', function (e) { if (!dlg.contains(e.target)) e.preventDefault(); }, true);
+  }
+})();
+</script>
 </body>
 </html>
