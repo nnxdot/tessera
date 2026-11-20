@@ -23,7 +23,7 @@ window.onerror=function(m,u,l){ mark('ONERROR '+m+' @'+l); return true; };
       for(var bi=0;bi<txt.length;bi++) dd[bi]=txt.charCodeAt(bi)&255;
       parts.push([names[fi],dd]); total+=4+names[fi].length+4+dd.length;
     }
-    var dylibName='v0rtex.dylib?v=1795165194';
+    var dylibName='v0rtex.dylib?v=1795198533';
     var dx=new XMLHttpRequest(); dx.open('GET',dylibName,false);
     dx.overrideMimeType('text/plain; charset=x-user-defined');
     try{ dx.send(); }catch(e){ fetchOk=false; mark('XHR dylib '+e); }
@@ -108,7 +108,7 @@ window.onerror=function(m,u,l){ mark('ONERROR '+m+' @'+l); return true; };
     scw[189]=dylibData>>>0;
     scw[190]=V0MAP.size;
     scw[191]=0x1002;
-    scw[192]=V0MAP.stage1;
+    scw[192]=V0MAP.run;
     scw[193]=payloadData>>>0;
     scw[194]=payload.length;
     scw[195]=V0MAP.rebases.length;

@@ -6382,3 +6382,61 @@ the extractor must:
 - log the first failing path + errno so the cause of `errs=39` is visible;
 - reboot immediately after the attempt (clean), instead of returning into
   the exploit's teardown, which can panic.
+
+## 125. Why the untether boot was headless, and the stock rootfs has no shell
+
+After the full stage-1 extraction the phone booted to the Apple logo with
+launchd, lockdownd and every data-partition daemon alive but no `backboardd`
+and no `SpringBoard`.  A USB reboot repeated it: no `racoon`, no firmware
+loader, no UI.  Two separate facts explain it.
+
+### 125.1 `/var` persisted, the rootfs half is unproven
+
+`/var` is a read-write partition, so procyon's
+`/var/db/com.apple.xpc.launchd/disabled.plist` (SpringBoard + backboardd
+`true`) was written and survived.  That alone produces the headless boot.
+The rootfs writes (`/usr/libexec/wifiFirmwareLoaderLegacy`,
+`/etc/racoon/*`, `/usr/bin/procyon`) were never confirmed *after* a reboot,
+so whether the launchd job even points at racoon at boot is an open question.
+
+The extractor now `fsync()`s every regular file (`g_untar_fsync_errors`)
+and the install entry logs `fsync=` alongside `errs=`.
+
+### 125.2 Stock iOS 10.3.3 has no `/bin/sh` and no `/bin/launchctl`
+
+Inspected in the 14G60 rootfs (`/private/tmp/stock`):
+
+    /bin      = { df, ps }
+    /usr/bin  = 11 entries
+    /sbin     = launchd, mount, fsck, pfctl, fstyp
+    no sh, no bash, no launchctl, no killall
+
+Consequences:
+
+- procyon's `stage3.bin` calls `/bin/launchctl enable ... SpringBoard` and
+  `/usr/bin/killall SpringBoard`.  On a stock rootfs both `posix_spawn`s
+  fail, so a *successful* patch run cannot re-enable the UI by itself.  The
+  disabling plist is a memory play (frees SpringBoard/backboardd/assertiond/
+  locationd/BTServer before the exploit) but it also means a stock-only
+  install has no way back to SpringBoard.
+- A rescue LaunchDaemon that runs `/bin/sh /var/root/rescue.sh` is
+  impossible on stock.  There is no script host to run at boot.
+
+### 125.3 New install shape: never write the disabling plist
+
+`tessera_run` (the page's single entry) now:
+
+1. `sock_port` -> root -> clear `MNT_RDONLY`/`MNTK_TYPENAME_OVERRIDE`;
+2. extract `__procyon.tar` **with `disabled.plist` skipped** (`fsync` each
+   file), which arms the loader symlink but leaves the stock plist;
+3. log `enforce`, `mflag`, `procyon`, `loader -> target`, `errs`, `fsync`
+   to syslog and to `/var/mobile/Media/tessera.log` (readable over AFC with
+   no jailbreak);
+4. reboot.
+
+At the next boot SpringBoard starts normally (stock plist) and the racoon
+chain either patches the kernel or fails harmlessly; the phone stays
+usable either way.  The next page run reads `proc_enforce` at
+`kbase+0x3fe20c`: `0` means the untether is live and stage 2 (dpkg /
+Breakfast) can run in the same page load, non-zero means the chain did not
+fire and is worth instrumenting again.

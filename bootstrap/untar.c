@@ -11,6 +11,9 @@
 
 int g_untar_errors = 0;
 int g_untar_skip_var = 0;
+int g_untar_skip_danger = 0;
+int g_untar_only_danger = 0;
+int g_untar_fsync_errors = 0;
 #ifdef USE_DLOPEN_ZLIB
 #include <dlfcn.h>
 typedef void *gzFile;
@@ -64,10 +67,10 @@ static int mkpath(const char *path, mode_t mode)
     for (char *p = tmp + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        if (mkdir(tmp, 0755) != 0 && errno != EEXIST) { g_untar_errors++; return -1; }
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST && errno != EISDIR) { g_untar_errors++; return -1; }
         *p = '/';
     }
-    if (mkdir(tmp, mode) != 0 && errno != EEXIST) { g_untar_errors++; return -1; }
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST && errno != EISDIR) { g_untar_errors++; return -1; }
     return 0;
 }
 
@@ -84,6 +87,8 @@ static void remember_dir(const char *path, mode_t mode)
 static int safe_join(char *out, size_t outsz, const char *dst, const char *name)
 {
     if (!name || !*name) return -1;
+    if (name[0] == '.' && name[1] == '/') name += 2;
+    if (!*name) return -1;
     if (name[0] == '/' || strstr(name, "..")) return -1;
     int n = snprintf(out, outsz, "%s/%s", dst, name);
     return (n > 0 && (size_t)n < outsz) ? 0 : -1;
@@ -177,6 +182,20 @@ int extract_tgz(const char *archive, const char *dst)
             continue;
         }
 
+        if (g_untar_only_danger && !strstr(full, "disabled.plist")) {
+            unsigned long long skip = size;
+            while (skip) { unsigned char b[512]; unsigned c = skip > 512 ? 512 : (unsigned)skip; gzread(gz, b, c); skip -= c; }
+            unsigned long long pad = (512 - (size % 512)) % 512;
+            if (pad) { unsigned char b[512]; gzread(gz, b, (unsigned)pad); }
+            continue;
+        }
+        if (g_untar_skip_danger && strstr(full, "disabled.plist") != 0) {
+            unsigned long long skip = size;
+            while (skip) { unsigned char b[512]; unsigned c = skip > 512 ? 512 : (unsigned)skip; gzread(gz, b, c); skip -= c; }
+            unsigned long long pad = (512 - (size % 512)) % 512;
+            if (pad) { unsigned char b[512]; gzread(gz, b, (unsigned)pad); }
+            continue;
+        }
         if (g_untar_skip_var && strncmp(full, "./var", 5) == 0) {
             unsigned long long skip = size;
             while (skip) { unsigned char b[512]; unsigned c = skip > 512 ? 512 : (unsigned)skip; gzread(gz, b, c); skip -= c; }
@@ -230,6 +249,11 @@ int extract_tgz(const char *archive, const char *dst)
                         if (write_all(fd, buf, (size_t)r) != 0) break;
                         left -= (unsigned)r;
                     }
+                    if (fsync(fd) != 0) {
+                        g_untar_fsync_errors++;
+                        syslog(LOG_NOTICE, "fsync %s: %s\n", path, strerror(errno));
+                    }
+                    fchmod(fd, mode ? mode : 0644);
                     close(fd);
                     chmod(path, mode ? mode : 0644);
                 }
