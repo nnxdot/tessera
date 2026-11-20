@@ -6291,3 +6291,53 @@ it is not writable (`TESSERA-STAGE1-SKIP`).  Earlier, extracting only the
 `/var` half of procyon wrote its `disabled.plist`, which disables SpringBoard
 and backboardd, leaving the phone stuck at the Apple logo; a restore was
 needed.  That can no longer happen.
+
+## 122. sock_port replaces v0rtex: deterministic tfp0 on stock
+
+v0rtex's per-boot failures (one boot landed 12 times, the next five panicked
+on attempt 1) made the stock test loop unusable.  The 32-bit `sock_port`
+implementation from `Dylbin/sockH3lix` (the "higher success rate" h3lix
+variant) is now vendored in `bootstrap/sockport/` and built into the payload
+dylib.
+
+First feasibility check (plain page, no exploit):
+
+    TESSERA-SOCKTEST socket=10 errno=0
+    TESSERA-SOCKTEST np=0/0 mtu=0/0 disc=0/0
+
+WebContent's sandbox allows the AF_INET6 socket and IPv6 options, so the
+exploit is usable from the page.  Then, on stock:
+
+    [!] exploit started!
+    [+] initialized IOSurface
+    [+] tfp0: 0x4c03
+    Kernel base: 0x91001000
+    TESSERA-SOCKPORT kr=0 magic=0xfeedface got=4
+
+tfp0 + kernel base + a validated kernel read, in under a second, no panic.
+Notes for the port:
+
+- `printf` is replaced by `sp_log` -> `syslog(3)` (formatting into a buffer
+  is still fatal in WebContent).
+- offsets are the 10.x 32-bit table (`bootstrap/sockport/offsets.c`), and
+  `fake_task_size` is 0x400.
+- `IOSURFACE_*` selectors are shared with v0rtex.m (removed the duplicates).
+- The image now has a bss (`size 0x20000 > copy 0x18000`), so the page pads
+  the fetched dylib buffer to `V0MAP.size + 0x2000` before addrof; the loader
+  copies `size` bytes and the rebase table sits at `V0MAP.size`.
+
+### Remaining piece
+
+With sock_port's kread/kwrite the mount work continues without v0rtex:
+
+- the mount syscall as WebContent fails `EPERM` (uid 501), and the root
+  mount carries `MNTK_TYPENAME_OVERRIDE` (`mkern=0x80590000`), which the VFS
+  also rejects for rw upgrades;
+- the plan is to steal the kernel ucred through a pid-matched task-list walk
+  (`kernel_task` -> tasks -> bsd_info -> pid), clear `MNTK_TYPENAME_OVERRIDE`
+  and `MNT_ROOTFS` in the live mount, then remount and extract.
+
+The last two attempts panicked inside/after the exploit's tail (the cleanup
+writes its ipc table; that cleanup is now skipped, and the run after that had
+no captured log because the USB syslog dropped across the reboot).  The
+phone reboots to stock each time; no state is persisted.

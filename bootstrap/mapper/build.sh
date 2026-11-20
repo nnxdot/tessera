@@ -17,6 +17,7 @@ cd "$(dirname "$0")"
 SDK=${SDK:-/tmp/sdks/iPhoneOS10.3.sdk}
 DSC=${DSC:-/tmp/lab/dsc/dyld_shared_cache_armv7s}
 SRC=${SRC:-/tmp/v0rtex/src}
+SP=${SP:-../sockport}
 OUT=${OUT:-./out}
 STAGE=${STAGE:-/tmp/stage0}
 PAYLOAD=${PAYLOAD:-../v0_payload.m}
@@ -43,11 +44,17 @@ print("loader", len(words) * 4, "bytes")
 PY
 cp "$OUT/loader.bin" "$OUT/loader_words.json" "$STAGE/"
 
-# 2. payload dylib
+# 2. payload dylib (sock_port exploit objects + payload)
+mkdir -p "$OUT/sp"
+for f in sock_port_exploit exploit_utilities iosurface kernel_memory offsets; do
+  clang -target armv7-apple-ios10.3 -isysroot "$SDK" -marm -O2 -fno-objc-arc \
+    -fblocks -fno-stack-protector -D_FORTIFY_SOURCE=0 -I"$SP" -c "$SP/$f.c" -o "$OUT/sp/$f.o"
+done
 clang -target armv7-apple-ios10.3 -isysroot "$SDK" -marm -O2 -fno-objc-arc \
   -fno-stack-protector -D_FORTIFY_SOURCE=0 -DNO_GZIP -dynamiclib -I"$SRC" \
   -o "$OUT/v0rtex.dylib" \
   "$SRC/v0rtex.m" "$SRC/offsets.m" "$PAYLOAD" ../untar.c libc_stubs.s \
+  "$OUT"/sp/*.o \
   -Wl,-undefined,dynamic_lookup
 
 # 3. relocation plan + page constants
