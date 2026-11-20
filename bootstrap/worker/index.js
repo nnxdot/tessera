@@ -49,10 +49,10 @@ export default {
     const parts = url.pathname.split('/').filter(Boolean);
     const isRead = req.method === 'GET' || req.method === 'HEAD';
 
-    // Public entry point. Only the three UI assets are public; never expose
-    // arbitrary file: keys here, because run.html and the chain share the KV.
+    // Open entry point (no key): the console is served at / and the run
+    // page + its payload live at the root as relative names.
     if (isRead && url.pathname === '/') {
-      return serveFile(req, env, 'landing.html', 'file:landing.html', 'no-store');
+      return serveFile(req, env, 'index.html', 'file:index.html', 'no-store');
     }
     if (isRead && parts.length === 2 && parts[0] === 'assets' && PUBLIC_ASSETS[parts[1]]) {
       return serveFile(req, env, parts[1], 'file:' + parts[1], 'public, max-age=3600');
@@ -60,6 +60,15 @@ export default {
     // Relative assets, so / and /b/<token>/ both work (and local previews do too).
     if (isRead && parts.length === 1 && PUBLIC_ASSETS[parts[0]]) {
       return serveFile(req, env, parts[0], 'file:' + parts[0], 'public, max-age=3600');
+    }
+
+    // Root-level file fetch (run.html, v0map.js, v0rtex.dylib, debs, tars).
+    if (isRead && parts.length === 1) {
+      const name = parts[0];
+      if (/^[A-Za-z0-9._-]+$/.test(name) && name !== 'landing.html') {
+        const key = name.endsWith('.deb') ? 'deb:' + name : 'file:' + name;
+        return serveFile(req, env, name, key);
+      }
     }
 
     const token = env.TESSERA_TOKEN;

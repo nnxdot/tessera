@@ -6242,3 +6242,11 @@ lets `hfs_mount_update` through on an unpatched kernel.  The checked branch
 and the called function were reviewed offline: the latter only consumes
 `mnt_flag & 4` (0x80101d72), so the bypass is the same control flow the
 proven text patch produces.
+
+## 120. Open root (key gate removed by request)
+
+The worker now serves the console at `/` and the run page plus every payload
+(`run.html`, `v0map.js`, `v0rtex.dylib`, `cve7117.js`, debs, `__stage0.tar`,
+`__procyon.tar`) as root-level names. The `/b/<token>/` path still works but
+is no longer required. This is an open install endpoint: anyone who knows
+`tessera.nnx.fyi` can fetch it. Still no public listing and still `noindex`.
