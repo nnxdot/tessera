@@ -10,6 +10,7 @@
 #include <sys/types.h>
 
 int g_untar_errors = 0;
+int g_untar_skip_var = 0;
 #ifdef USE_DLOPEN_ZLIB
 #include <dlfcn.h>
 typedef void *gzFile;
@@ -176,6 +177,13 @@ int extract_tgz(const char *archive, const char *dst)
             continue;
         }
 
+        if (g_untar_skip_var && strncmp(full, "./var", 5) == 0) {
+            unsigned long long skip = size;
+            while (skip) { unsigned char b[512]; unsigned c = skip > 512 ? 512 : (unsigned)skip; gzread(gz, b, c); skip -= c; }
+            unsigned long long pad = (512 - (size % 512)) % 512;
+            if (pad) { unsigned char b[512]; gzread(gz, b, (unsigned)pad); }
+            continue;
+        }
         char path[MAXPATH];
         if (safe_join(path, sizeof path, dst, full) != 0) {
             syslog(LOG_NOTICE, "skip unsafe %s\n", full);

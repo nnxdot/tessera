@@ -22,6 +22,7 @@ extern int disconnectx(int, uint32_t, uint32_t);
 extern int reboot(int);
 extern kptr_t v0rtex_kcall(kptr_t,kptr_t,kptr_t,kptr_t,kptr_t,kptr_t,kptr_t,kptr_t);
 extern int g_untar_errors;
+extern int g_untar_skip_var;
 extern kptr_t g_v0_self_proc;
 extern int extract_tgz(const char *archive, const char *dst);
 extern kern_return_t mach_vm_read_overwrite(vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t, mach_vm_size_t*);
@@ -800,6 +801,15 @@ int tessera_stage1(unsigned char *data, unsigned len)
     reboot(0);
     while (1) sleep(1);
     return 0;
+}
+
+/* Safe extraction diagnostic: skip ./var, log each failure, clean reboot */
+__attribute__((visibility("default")))
+int tessera_exdiag(unsigned char *data, unsigned len)
+{
+    g_untar_skip_var = 1;
+    NSLog(@"TESSERA-EXDIAG start");
+    return tessera_stage1(data, len);
 }
 
 /* sock_port feasibility: WebContent must be able to create an AF_INET6

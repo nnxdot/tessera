@@ -8,8 +8,8 @@
 <meta name="color-scheme" content="dark">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
-<meta name="apple-mobile-web-app-title" content="hold.sh">
-<title>hold.sh</title>
+<meta name="apple-mobile-web-app-title" content="Tessera">
+<title>Tessera</title>
 <style>
   :root {
     /* true neutral darks, one tone step per layer */
@@ -96,6 +96,7 @@
     font-weight: 700;
     letter-spacing: -0.03em;
   }
+  .title .mark { width: 24px; height: 24px; vertical-align: -3px; margin-right: 8px; }
 
   ::selection { background: rgba(122, 240, 168, 0.28); color: #fff; }
 
@@ -575,7 +576,7 @@
 <main class="app" id="app">
 
   <header class="top">
-    <h1 class="title">hold.sh</h1>
+    <h1 class="title"><svg class="mark" viewBox="0 0 32 32" width="24" height="24" role="img" aria-label="Tessera"><g fill="#e9e7df"><rect x="1" y="1" width="8" height="8"/><rect x="12" y="1" width="8" height="8"/><rect x="23" y="1" width="8" height="8" opacity=".26"/><rect x="1" y="12" width="8" height="8"/><rect x="23" y="12" width="8" height="8"/><rect x="1" y="23" width="8" height="8"/><rect x="12" y="23" width="8" height="8"/><rect x="23" y="23" width="8" height="8" opacity=".26"/></g><rect x="12" y="12" width="8" height="8" fill="#ffb35c"/></svg>Tessera</h1>
   </header>
 
   <section class="term" aria-label="Terminal">
@@ -629,7 +630,7 @@
 <section class="screen" id="screen" role="dialog" aria-modal="true" aria-labelledby="screen-title" hidden>
   <div class="screen-inner">
     <div class="screen-bar">
-      <button type="button" class="back" id="back"><svg viewBox="0 0 10 17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 1.5l-7 7 7 7"/></svg>hold.sh</button>
+      <button type="button" class="back" id="back"><svg viewBox="0 0 10 17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 1.5l-7 7 7 7"/></svg>Tessera</button>
     </div>
     <h2 class="screen-title" id="screen-title"></h2>
     <div id="screen-body"></div>
@@ -640,12 +641,12 @@
 <div class="unsup" id="unsup" role="alertdialog" aria-modal="true" aria-labelledby="unsup-title" aria-describedby="unsup-body" hidden>
   <div class="unsup-card" tabindex="-1">
     <div class="unsup-term" aria-hidden="true">
-      <div><span class="p">$</span> hold.sh</div>
+      <div><span class="p">$</span> Tessera</div>
       <div class="e">error: device not supported</div>
       <div><span class="p">$</span> <span class="cur"></span></div>
     </div>
     <h2 id="unsup-title">Not supported</h2>
-    <p id="unsup-body">hold.sh can't run on this device.</p>
+    <p id="unsup-body">Tessera can't run on this device.</p>
   </div>
 </div>
 
@@ -707,7 +708,7 @@
   }
 
   var ABOUT = [
-    'hold.sh \u2014 installer for a stock iPhone 5 on iOS 10.3.3.',
+    'Tessera \u2014 installer for a stock iPhone 5 on iOS 10.3.3.',
     '',
     'Hold the button to run the first stage: WebKit -> sock_port ->',
     'kernel R/W -> procyon untether on the rootfs. The phone reboots',
@@ -726,7 +727,7 @@
         '  run      first stage (same as holding the button)',
         '  status   device and install state',
         '  device   device details',
-        '  about    what hold.sh does',
+        '  about    what Tessera does',
         '  clear    clear the terminal'
       ].join('\n');
     },
@@ -760,7 +761,7 @@
      Rename labels, add or remove rows, and fill in the functions.
      Toggle and select values are remembered on the viewer's device. */
   var OPTIONS = [
-    { id: 'about', type: 'action', label: 'About hold.sh',
+    { id: 'about', type: 'action', label: 'About Tessera',
       run: function () { print(ABOUT); } },
 
     { id: 'device', type: 'action', label: 'This device',
