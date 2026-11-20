@@ -16,6 +16,18 @@
 #import "offsets.h"
 
 extern char **environ;
+static int kvread32(task_t, kptr_t, uint32_t *);
+static int kvwrite32(task_t, kptr_t, uint32_t);
+mach_port_t g_tfp0 = MACH_PORT_NULL;
+uint32_t g_my_ucred = 0;
+uint32_t g_kernproc = 0;
+int tf_kvread32(mach_port_t tp, uint32_t va, uint32_t *out) { return kvread32(tp, va, out); }
+int tf_kvwrite32(mach_port_t tp, uint32_t va, uint32_t v) { return kvwrite32(tp, va, v); }
+extern int phys_init(uint32_t ucred, uint32_t kernproc, uint32_t kb);
+extern int ktext_byte(uint32_t va, uint8_t b);
+extern uint32_t kvtophys(uint32_t va);
+extern uint32_t phys_mbase(void);
+extern uint32_t phys_ttep(void);
 extern mach_port_t sock_port_get_tfp0(kptr_t *);
 extern void init_kernel_memory(mach_port_t);
 extern int disconnectx(int, uint32_t, uint32_t);
@@ -687,6 +699,7 @@ int tessera_sphfs(void)
     if (ktask) kvread32(tp, ktask + 0x22c, &kproc);
     if (kproc) kvread32(tp, kproc + 0x98, &kcred);
     if (myproc && kcred) { kvwrite32(tp, myproc + 0x98, kcred); setuid(0); setgid(0); }
+    g_tfp0 = tp; g_my_ucred = kcred; g_kernproc = kproc;
     NSLog(@"TESSERA-SPHFS uid=%d pid=%d proc=0x%x", getuid(), mypid, (unsigned)myproc);
 
     uint32_t vn = 0, mp = 0, mf = 0, mk = 0;
@@ -909,6 +922,24 @@ int tessera_run(unsigned char *data, unsigned len)
     uint32_t enf = 0xffffffffu, mf2 = 0;
     kvread32(tp, kva_of(kb, 0x803fe20cu), &enf);
     if (mp) kvread32(tp, mp + 0x38, &mf2);
+
+    /* Physical map (ported from procyon stage3): needed for kernel-text
+       writes, and proves the mapping before we touch mount(). */
+    int pr = phys_init(g_my_ucred, g_kernproc, kb);
+    NSLog(@"TESSERA-RUN phys=%d", pr);
+    {
+        char pl[200];
+        snprintf(pl, sizeof pl, "phys=%d mbase=0x%x ttep=0x%x", pr,
+                 (unsigned)phys_mbase(), (unsigned)phys_ttep());
+        tf_mlog(pl);
+    }
+    if (pr == 0) {
+        /* procyon's mount_patch: turn the conditional branch into an
+           unconditional one so mount("/", rw) is allowed. */
+        int mp1 = ktext_byte(kb + 0x1020e2 + 1, 0xe0);
+        NSLog(@"TESSERA-RUN mountpatch=%d", mp1);
+        tf_mlog(mp1 == 0 ? "mountpatch ok" : "mountpatch fail");
+    }
 
     /* Real remount.  mount("/", rw) is refused by a compile-time SECURE_KERNEL
        check that only fires while the root mount has MNT_ROOTFS set; clearing

@@ -6510,3 +6510,40 @@ a persistent rootfs and the untether fires on the following boot.  If the
 WebKit chain keeps failing, the replacement is sockH3lix's `kexec`/PTE text
 write (already vendored under `bootstrap/sockport/`), which also removes the
 two-stage split.
+
+## 127. Physmap port (from procyon stage3) - implemented, not yet exercised
+
+`bootstrap/physmap.m` reproduces procyon's physical-memory mapping in C on top
+of `tfp0` (no UAF primitive needed, unlike stage3):
+
+1. write the 20 bytes at `ucred+0x64` that make IOSurface hand a
+   `PurpleGfxMem` surface to this credential (restored afterwards);
+2. `IOSurfaceCreate` 0x20000, `mach_make_memory_entry_64` on its base, then a
+   second, overlapping entry with size 0xffffc000 at offset 0x8000 -
+   `oob_entry`, whose byte offsets are physical addresses;
+3. find `mapping_base` by mapping 32 MB of the object and scanning for the
+   kernel Mach-O header (`0xfeedface` / `MH_EXECUTE`), so
+   `mapping_base = 0x80001000 - offset`;
+4. `pmap->ttep` from `kernproc->task->vm_map->pmap` (task 0x14, vm_map 0x28,
+   pmap 0x4), then `kvtophys()` walks L1/L2 with `physread32`;
+5. `ktext_write()` / `ktext_byte()` write kernel text through the physical
+   map - the one thing `mach_vm_write` cannot do (it panics on RO text).
+
+Wired into `tessera_run` after the credential steal:
+
+    phys_init(ucred, kernproc, kbase)     -> "phys=0 mbase=0x.. ttep=0x.."
+    ktext_byte(kbase + 0x1020e2 + 1, 0xe0) -> procyon's mount_patch
+    clear MNT_ROOTFS + mount("hfs","/",MNT_UPDATE)
+    extract __procyon.tar without disabled.plist, fsync
+    reboot
+
+With that one run the rootfs is genuinely rw, so the staged files survive the
+reboot and the loader symlink is live at boot - which is the whole remaining
+install.  The Mac-side build is clean (`missing []`, dylib md5 matches what is
+served).
+
+Not yet exercised end to end: the cve7117/JIT chain kept failing on the device
+before the entry could be reached (see 126.3), including immediate WebContent
+crashes that Safari turns into a reload loop.  Next session should start by
+getting one chain hit; everything downstream is written and logged step by
+step (`root-done`, `phys=`, `mountpatch`, `remount`, `phase1`).
