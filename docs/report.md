@@ -6091,3 +6091,48 @@ MobileSafari never starts (no process, no request marks), so the next run
 needs one manual unlock. Pages ready: `run_entry.html` (CHK readbacks +
 remount), `run_prottest.html` (kernel-text protection primitive), and
 `run_verify.html` (probe).
+
+### 117.6 Step 2 validation (green)
+
+On the 23:52 boot (`kbase=0x82401000`, `tfp0=0x304207`, uid/euid 0) the entry
+run produced the full expected readback set, first try:
+
+    CHK mount=0xf01ae040 expect f01ae040
+    CHK proc=0x00000000 expect 0
+    CHK cslv=0x47702000 expect 47702000
+    CHK amfiexec=0xbf00bf00 expect bf00bf00
+    CHK amfisig=0xbf00bf00 expect bf00bf00
+    CHK amficred=0xbf00bf00 expect bf00bf00
+    CHK amfiflags=0x517cf421 expect 517cf421
+    CHK csops=0xbf00bf00 expect bf00bf00
+    TESSERA-MOUNTPATCH already=0xf01ae040
+    TESSERA-AMFI already patched
+    RM after flags=0x480d008 ro=0
+    TESSERA-ROOTFS rw=0 dpkg=0 procyon=0
+
+The physical→virtual conversion is therefore right for every site. The
+mount guard keeps an already-patched boot from panicking.
+
+Remount was validated the hard way: `/sbin/mount -u -o ro /` (touch `/x`
+fails), run the entry, `/` is rw again (`ro=0`) and `touch /x` from SSH
+succeeds. The first attempt returned `rw=-14` (EFAULT) because we passed a
+`statfs` as mount data; hfs `MNT_UPDATE` wants a `char **` to the device path
+(procyon: `mount("hfs", "/", MNT_UPDATE, &dev)` with
+`/dev/disk0s1s1`). Both payloads now do that and log the post-mount flags.
+
+### 117.7 Live site
+
+`file:v0rtex.dylib`, `file:v0map.js` and `file:run.html` were re-uploaded to
+KV and verified by SHA-256 over `https://tessera.nnx.fyi/b/<token>/...`
+(all three match the local builds). Loading the live 20 MB page does reach
+the exploit and then panicked with v0rtex's documented
+`pmap_tte_deallocate(): ... refcnt=0x1` (kernel text base `0x82401000`),
+i.e. the hosting path works and the remaining limit is v0rtex's stability,
+not the mapper.
+
+### 117.8 Next
+
+- Run `V0MAP.prottest` (local page) to prove `mach_vm_protect(kern_text,
+  RWX)` + byte write before taking the stock path; if that panics, stage 1
+  needs procyon's physical-map write instead.
+- Then the stock restore and the two real page loads, with the user present.
