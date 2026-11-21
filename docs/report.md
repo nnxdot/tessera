@@ -7164,3 +7164,26 @@ Minimal fix to test (no kexec needed):
 5. sync();  log flags, dirty read-back, vcbAtrb.
 6. reboot; the marker should survive, because the VH is dirty on disk and the
    journal now gets replayed.
+
+## 145. Implemented: verified dirty-byte write + fsync'd marker
+
+`tessera_run` now, after the proven `mount(MNT_UPDATE)` upgrade:
+
+    hfsmp = *(rootmnt + 0x8b4)                  /* _vfs_fsprivate */
+    validate: *(hfsmp+4) in {512,1024,2048,4096} and *(hfsmp+8) > 1000
+    clear HFS_READ_ONLY (bit 0 of *(hfsmp)) if set
+    *(u32*)(hfsmp+0xB0) |= 0x00010000           /* hfs_header_dirty @ +0xB2 */
+    marker written explicitly + fsync + close
+    sync()
+    read back flags, dirty/minor, vcbAtrb and the raw VH at byte 1024
+
+The old diag block's `*(hfsmp+0x30)==mp` validation is no longer in the path
+(it rejected the real hfsmount, so the dirty byte was never written); its
+0x00010100 mask also clobbered +0xB1 and is replaced by 0x00010000.
+
+Log lines to read on the next run:
+
+    dirty PRE hfsmp=… bs=… bc=… flags=… atrb=… jnl=…
+    dirty SET b0 … -> … dirty=1 minor=0 disk_atrb=…
+    dirty POST flags=… dirty=0 minor=0 atrb=… (was …) disk_atrb old -> new
+    (next boot) run … mark=0        <- marker survived

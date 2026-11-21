@@ -1114,8 +1114,77 @@ int tessera_run(unsigned char *data, unsigned len)
         }
     }
 
-    /* write a marker and flush it, so the next boot can prove persistence */
-    tf_write("/usr/.tessera-persist", "tessera\n", 8, 0644);
+    /* ---- persistence: set hfs_header_dirty, then let sync() flush ----
+       Verified against the 10.3.3 kernelcache + hfs-366.70.1:
+         hfsmount+0xB2 hfs_header_dirty        hfsmount+0xB3 minor_change
+         hfsmount+0xB4 vcbAtrb                 hfsmount+0x3BC jnl
+         hfsmount+0x480 hfs_syncers            hfsmount+0x484 freeze_state
+         IsVCBDirty(vcb) = minor || dirty      (hfs.h:475, NOT vcbAtrb)
+         hfs_sync(mp, MNT_WAIT, ctx) -> hfs_flushvolumeheader(hfsmp, 1)
+                                       -> hfs_flush(hfsmp, JOURNAL)
+       _vfs_fsprivate(mp) is literally `ldr r0,[r0,#0x8b4]; bx lr`.
+       hfs_mountfs' own write-upgrade clears vcbAtrb's unmounted bit but calls
+       hfs_flushvolumeheader while HFS_READ_ONLY is still set, which returns 0
+       without writing the VH; the volume therefore stays "cleanly unmounted"
+       on disk and the journal is never replayed at boot.  Set the dirty byte
+       ourselves, after the upgrade, and sync. */
+    {
+        int mfd = open("/usr/.tessera-persist", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        char ml[160];
+        if (mfd < 0) {
+            snprintf(ml, sizeof ml, "mark: open failed errno=%d", errno);
+        } else {
+            errno = 0;
+            ssize_t mw = write(mfd, "tessera\n", 8);
+            int mwe = errno;
+            errno = 0;
+            int mf = fsync(mfd);
+            int mfe = errno;
+            close(mfd);
+            snprintf(ml, sizeof ml, "mark write=%d errno=%d fsync=%d errno=%d",
+                     (int)mw, mwe, mf, mfe);
+        }
+        tf_mlog(ml);
+    }
+
+    uint32_t dmp = 0, dbs = 0, dbc = 0, dfl = 0, dw0 = 0, dw1 = 0;
+    uint32_t dsk0 = 0, dsk1 = 0, dat0 = 0;
+    {
+        int dfd = open("/dev/disk0s1s1", O_RDONLY);
+        if (dfd >= 0) {
+            unsigned char vh[512];
+            if (pread(dfd, vh, 512, 1024) == 512)
+                dsk0 = ((uint32_t)vh[4] << 24) | ((uint32_t)vh[5] << 16) |
+                       ((uint32_t)vh[6] << 8) | (uint32_t)vh[7];
+            close(dfd);
+        }
+    }
+    if (mp) kvread32(tp, mp + 0x8b4, &dmp);
+    if (dmp) kvread32(tp, dmp + 4, &dbs);
+    if (dmp) kvread32(tp, dmp + 8, &dbc);
+    {
+        char dl[220];
+        if (dmp && (dbs == 512 || dbs == 1024 || dbs == 2048 || dbs == 4096) && dbc > 1000) {
+            kvread32(tp, dmp, &dfl);
+            if (dfl & 1u) { kvwrite32(tp, dmp, dfl & ~1u); dfl &= ~1u; }
+            uint32_t dat = 0, djn = 0;
+            kvread32(tp, dmp + 0xb4, &dat);
+            dat0 = dat;
+            kvread32(tp, dmp + 0x3bc, &djn);
+            snprintf(dl, sizeof dl, "dirty PRE hfsmp=0x%x bs=0x%x bc=%u flags=0x%08x atrb=0x%08x jnl=0x%x",
+                     dmp, dbs, dbc, dfl, dat, djn);
+            tf_mlog(dl);
+            kvread32(tp, dmp + 0xb0, &dw0);
+            kvwrite32(tp, dmp + 0xb0, dw0 | 0x00010000u);   /* +0xB2 = dirty */
+            kvread32(tp, dmp + 0xb0, &dw1);
+            snprintf(dl, sizeof dl, "dirty SET b0 0x%08x -> 0x%08x dirty=%u minor=%u disk_atrb=0x%08x",
+                     dw0, dw1, (dw1 >> 16) & 0xffu, (dw1 >> 24) & 0xffu, dsk0);
+            tf_mlog(dl);
+        } else {
+            snprintf(dl, sizeof dl, "dirty: BAD hfsmp=0x%x bs=0x%x bc=%u", dmp, dbs, dbc);
+            tf_mlog(dl);
+        }
+    }
 
     /* phase 1 first: write the file set into the buffer cache (cheap), then
        remount the rootfs rw and sync so the dirty pages are journalled to
@@ -1139,7 +1208,28 @@ int tessera_run(unsigned char *data, unsigned len)
     tf_mlog(line);
     tf_write("/var/root/.tessera-phase1", "1\n", 2, 0644);
 
-    sync(); sleep(1);
+    errno = 0;
+    sync();
+    {
+        uint32_t f2 = 0, w2 = 0, a2 = 0;
+        if (dmp) kvread32(tp, dmp, &f2);
+        if (dmp) kvread32(tp, dmp + 0xb0, &w2);
+        if (dmp) kvread32(tp, dmp + 0xb4, &a2);
+        int dfd = open("/dev/disk0s1s1", O_RDONLY);
+        if (dfd >= 0) {
+            unsigned char vh[512];
+            if (pread(dfd, vh, 512, 1024) == 512)
+                dsk1 = ((uint32_t)vh[4] << 24) | ((uint32_t)vh[5] << 16) |
+                       ((uint32_t)vh[6] << 8) | (uint32_t)vh[7];
+            close(dfd);
+        }
+        char dl2[240];
+        snprintf(dl2, sizeof dl2,
+                 "dirty POST flags=0x%08x dirty=%u minor=%u atrb=0x%08x (was 0x%08x) disk_atrb 0x%08x -> 0x%08x",
+                 f2, (w2 >> 16) & 0xffu, (w2 >> 24) & 0xffu, a2, dat0, dsk0, dsk1);
+        tf_mlog(dl2);
+    }
+    sleep(1);
 
     /* Final step: mark the volume dirty ON DISK (clear kHFSVolumeUnmountedMask
        0x100 in the big-endian volume header at byte 1024).  A journaled volume
