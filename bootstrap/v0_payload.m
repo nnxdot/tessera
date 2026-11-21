@@ -927,6 +927,54 @@ static void kx_term(void)
        memory-object mappings and mach_vm_deallocate on them asserts in VM */
 }
 
+/* Journal state, straight from hfs-366.70.1 struct journal (armv7, 8-byte
+   locks), reached via hfsmp->jnl (+0x3BC).  Proves whether the transaction
+   was committed and whether home-location I/O completed; hfs_header_dirty==0
+   proves none of this. */
+static void journal_log(mach_port_t tp, uint32_t hfsmp, const char *tag)
+{
+    char l[240];
+    uint32_t J = 0, H = 0;
+    if (!hfsmp) { tf_mlog("jrn: no hfsmp"); return; }
+    kvread32(tp, hfsmp + 0x3bc, &J);
+    if (J < 0x80000000u) {
+        snprintf(l, sizeof l, "jrn %s: jnl=0x%x", tag, J);
+        tf_mlog(l);
+        return;
+    }
+    uint32_t fl = 0, ab = 0, fls = 0, aio = 0, wh = 0, whf = 0;
+    uint32_t cur = 0, comp = 0, act = 0, nst = 0, aS = 0, err = 0;
+    kvread32(tp, J + 0x38, &fl);
+    kvread32(tp, J + 0x40, &ab);
+    kvread32(tp, J + 0x44, &fls);
+    kvread32(tp, J + 0x48, &aio);
+    kvread32(tp, J + 0x4c, &wh);
+    kvread32(tp, J + 0x50, &whf);
+    kvread32(tp, J + 0x68, &H);
+    kvread32(tp, J + 0x84, &cur);
+    kvread32(tp, J + 0x88, &comp);
+    kvread32(tp, J + 0x8c, &act);
+    kvread32(tp, J + 0x90, &nst);
+    kvread32(tp, J + 0x9c, &aS);
+    kvread32(tp, J + 0x12c, &err);
+    snprintf(l, sizeof l,
+             "jrn %s: J=0x%x fl=0x%x ab=%u fls=%u aio=%u wh=%u whf=%u err=%u nst=%u cur=0x%x act=0x%x",
+             tag, J, fl, ab, fls, aio, wh, whf, err, nst, cur, act);
+    tf_mlog(l);
+    if (H >= 0x80000000u) {
+        uint32_t magic = 0, seq = 0, hs = 0, he = 0, hsz = 0;
+        kvread32(tp, H + 0x00, &magic);
+        kvread32(tp, H + 0x08, &hs);
+        kvread32(tp, H + 0x10, &he);
+        kvread32(tp, H + 0x18, &hsz);
+        kvread32(tp, H + 0x2c, &seq);
+        snprintf(l, sizeof l,
+                 "jrn %s: H=0x%x magic=0x%08x start=0x%x end=0x%x size=0x%x seq=0x%x activate=0x%x",
+                 tag, H, magic, hs, he, hsz, seq, aS);
+        tf_mlog(l);
+    }
+}
+
 static void vh_disk_log(const char *tag)
 {
     unsigned char vh[512];
@@ -1142,6 +1190,17 @@ int tessera_run(unsigned char *data, unsigned len)
             uint32_t dat = 0, djn = 0;
             kvread32(tp, dmp + 0xb4, &dat);
             dat0 = dat;
+            /* kHFSVolumeSoftwareLockMask 0x8000: the two boots where sync()
+               survived had this bit cleared (the old block cleared it); the
+               two that panicked had it set.  Clearing it in memory is what
+               made the earlier write-upgrades behave. */
+            if (dat & 0x8000u) {
+                kvwrite32(tp, dmp + 0xb4, dat & ~0x8000u);
+                snprintf(dl, sizeof dl, "dirty: atrb 0x%08x -> 0x%08x (unlock)",
+                         dat, dat & ~0x8000u);
+                tf_mlog(dl);
+                dat0 = dat & ~0x8000u;
+            }
             kvread32(tp, dmp + 0x3bc, &djn);
             snprintf(dl, sizeof dl, "dirty PRE hfsmp=0x%x bs=0x%x bc=%u flags=0x%08x atrb=0x%08x jnl=0x%x",
                      dmp, dbs, dbc, dfl, dat, djn);
@@ -1191,9 +1250,11 @@ int tessera_run(unsigned char *data, unsigned len)
     tf_mlog("phase1-marker");
 
     errno = 0;
-    tf_mlog("pre-sync");
-    sync();
-    tf_mlog("post-sync");
+    /* No userland sync() here: hfs_sync begins with vnode_iterate() over the
+       root mount, which is where the last two runs panicked (they never
+       reached the VH flush).  The kexec block below calls
+       hfs_flushvolumeheader + hfs_flush directly, which skips vnode_iterate. */
+    tf_mlog("pre-kx (sync skipped)");
     {
         uint32_t f2 = 0, w2 = 0, a2 = 0;
         if (dmp) kvread32(tp, dmp, &f2);
@@ -1221,6 +1282,7 @@ int tessera_run(unsigned char *data, unsigned len)
     if (dmp) {
         char kl[220];
         vh_disk_log("pre");
+        journal_log(tp, dmp, "pre");
         int kx = kx_init(tp, (uint32_t)kb);
         if (kx == 0) {
             uint32_t ks = kslide_of(kb);
@@ -1232,11 +1294,14 @@ int tessera_run(unsigned char *data, unsigned len)
                 kvread32(tp, dmp + 0xb0, &w);
                 kvwrite32(tp, dmp + 0xb0, w | 0x00010000u);   /* dirty again */
                 uint32_t r1 = kx_call(ks + 0x117cc49, dmp, 1, ctx, 0, 0, 0, 0); /* hfs_sync */
-                uint32_t r2 = kx_call(ks + 0x118e7cd, dmp, 2, 0, 0, 0, 0, 0);   /* FULL */
-                uint32_t r3 = kx_call(ks + 0x118e7cd, dmp, 1, 0, 0, 0, 0, 0);   /* JOURNAL_META */
-                uint32_t r4 = kx_call(ks + 0x118e7cd, dmp, 3, 0, 0, 0, 0, 0);   /* CACHE */
-                snprintf(kl, sizeof kl, "kx: sync=%u full=%u meta=%u cache=%u",
-                         r1, r2, r3, r4);
+                journal_log(tp, dmp, "post-sync");
+                uint32_t rv = kx_call(ks + 0x11801c5, dmp, 1, 0, 0, 0, 0, 0); /* flushvolumeheader(WAIT) */
+                uint32_t r2 = kx_call(ks + 0x118e7cd, dmp, 1, 0, 0, 0, 0, 0); /* JOURNAL_META */
+                journal_log(tp, dmp, "post-meta");
+                uint32_t r3 = kx_call(ks + 0x118e7cd, dmp, 3, 0, 0, 0, 0, 0); /* CACHE */
+                journal_log(tp, dmp, "post-cache");
+                snprintf(kl, sizeof kl, "kx: sync=%u vh=%u meta=%u cache=%u",
+                         r1, rv, r2, r3);
                 tf_mlog(kl);
             }
             kx_term();

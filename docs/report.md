@@ -7295,3 +7295,41 @@ Fixes now in the payload:
 Earlier boots that did not run the legacy block did `dirty 1 -> 0` through
 `sync()` without panicking, so the remaining path is proven; the panic was a
 direct consequence of the corrupted signature word.
+
+## 149. Correction: the sig-corruption theory was wrong; the panic is in sync()
+
+Run at 20:00 (?n=9) panicked twice, both times with a *valid* signature:
+
+    dirty PRE … atrb=0x80002000 flags=0x00a18034 jnl=0xc3050f00
+    dirty SET b0 0x0101482b -> 0x0101482b dirty=1 minor=1
+    phase1-marker
+    pre-sync              <- then the phone rebooted
+
+0x0101482b is vcbSigWord=0x482B with dirty=1 and minor=1 already set by the
+kernel.  Compare the two boots that survived sync() (19:21, 19:24):
+`b0=0x0000492b` (sig 0x492B, i.e. *corrupt*) with dirty=0, minor=0, and
+atrb=0x00002000.  So the signature was not what panicked - the surviving runs
+had it corrupted.
+
+What actually differs:
+
+    survived sync():  atrb=0x00002000 (software lock 0x8000 cleared), minor=0
+    panicked in sync(): atrb=0x80002000 (lock set), minor=1
+
+and sync() starts with `vnode_iterate(mp, 0, hfs_sync_callback, &args)` before
+it ever reaches hfs_flushvolumeheader, which fits a panic that leaves no later
+log line.
+
+Changes for the next run:
+
+- clear kHFSVolumeSoftwareLockMask (0x8000) in vcbAtrb before the flush (the
+  surviving boots had it cleared; the old block did it by accident);
+- do NOT call userland sync(); call hfs_flushvolumeheader(hfsmp,
+  HFS_FVH_WAIT), hfs_flush(JOURNAL_META), hfs_flush(CACHE) directly via kexec,
+  which skips vnode_iterate entirely;
+- journal object read before/after each call (report 148) so commit state is
+  visible without rebooting.
+
+If this panics too, the panic is in HFS's flush path itself rather than
+vnode_iterate, and the direct-buffer route (buf_meta_bread/buf_bwrite on the
+volume-header block) becomes the next approach.
