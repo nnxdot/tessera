@@ -930,7 +930,7 @@ static void kx_term(void)
 static void vh_disk_log(const char *tag)
 {
     unsigned char vh[512];
-    char l[220];
+    char l[240];
     memset(vh, 0, sizeof vh);
     errno = 0;
     int fd = open("/dev/disk0s1s1", O_RDONLY);
@@ -942,9 +942,21 @@ static void vh_disk_log(const char *tag)
     errno = 0;
     ssize_t r = pread(fd, vh, 512, 1024);
     int e = errno;
+    unsigned char v0[16];
+    memset(v0, 0, sizeof v0);
+    errno = 0;
+    ssize_t r0 = pread(fd, v0, 16, 0);
+    int e0 = errno;
     close(fd);
-    snprintf(l, sizeof l, "vh %s: r=%d errno=%d sig=%02x%02x atrb=%02x%02x%02x%02x",
-             tag, (int)r, e, vh[0], vh[1], vh[4], vh[5], vh[6], vh[7]);
+    uint32_t atrb = ((uint32_t)vh[4] << 24) | ((uint32_t)vh[5] << 16) |
+                    ((uint32_t)vh[6] << 8) | (uint32_t)vh[7];
+    snprintf(l, sizeof l,
+             "vh %s: r=%d e=%d b=%02x%02x%02x%02x%02x%02x%02x%02x sig=%02x%02x atrb=0x%08x",
+             tag, (int)r, e, vh[0], vh[1], vh[2], vh[3], vh[4], vh[5], vh[6], vh[7],
+             vh[0], vh[1], atrb);
+    tf_mlog(l);
+    snprintf(l, sizeof l, "vh %s@0: r=%d e=%d b=%02x%02x%02x%02x%02x%02x%02x%02x",
+             tag, (int)r0, e0, v0[0], v0[1], v0[2], v0[3], v0[4], v0[5], v0[6], v0[7]);
     tf_mlog(l);
 }
 

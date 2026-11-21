@@ -7226,3 +7226,39 @@ whole kexec path is skipped and nothing is patched.
 
 The fake vtable/client mappings are leaked on purpose: mach_vm_deallocate on a
 memory-object mapping asserts in VM (report 118/119).
+
+## 147. Reboot already syncs; so the failure is the journal, not a lost write
+
+xnu-3789.70.16 bsd/kern/kern_shutdown.c:149 reboot_kernel(howto): with howto=0
+(no RB_NOSYNC, no RB_QUICK) it runs proc_shutdown(), sync(NULL),
+vfs_unmountall(), then waits up to 100 rounds for count_busy_buffers() to reach
+zero.  So `reboot(0)` is not the thing discarding our writes; a full sync and
+unmount were already happening in every earlier attempt.
+
+Consequences:
+
+- `dirty 1->0` proves only that the in-memory VH was assembled:
+  MarkVCBClean runs before journal_modify_block_end()/hfs_end_transaction(),
+  and neither return is checked (hfs_vfsops.c ~4044-4181).
+- `hfs_sync`'s trailing `hfs_flush(HFS_FLUSH_JOURNAL)` return is ignored, and
+  HFS_FLUSH_JOURNAL sets neither JOURNAL_WAIT_FOR_IO nor a cache barrier.
+- `hfs_flush(HFS_FLUSH_FULL)` also hides the cache-flush error: journal_flush
+  records it and returns literal 0 (hfs_journal.c ~4604-4683).  So FULL is
+  weak diagnostically; JOURNAL_META (waits for I/O) followed by CACHE
+  (DKIOCSYNCHRONIZE, errno returned) is the honest pair.
+
+Therefore the current run calls, via kexec, and logs each result:
+
+    ctx = vfs_context_current()
+    r1  = hfs_sync(mp, MNT_WAIT, ctx)
+    r2  = hfs_flush(hfsmp, HFS_FLUSH_FULL)          (unmount-equivalent)
+    r3  = hfs_flush(hfsmp, HFS_FLUSH_JOURNAL_META)  (waits for journal/metadata IO)
+    r4  = hfs_flush(hfsmp, HFS_FLUSH_CACHE)         (device cache barrier, errno)
+
+plus a raw VH probe before/after (r, errno, bytes at 0 and 1024) so the bite
+of the volume header can be inspected without rebooting.
+
+If this still loses the marker while r1..r4 are all 0, the remaining suspects
+are replay-side, per hfs_journal.c: durable journal `end` checkpoint never
+written, JOURNAL_RESET, kJIJournalNeedInitMask, journal invalid, or
+lastMountedVersion != kHFSJMountVersion.
