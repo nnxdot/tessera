@@ -7262,3 +7262,36 @@ If this still loses the marker while r1..r4 are all 0, the remaining suspects
 are replay-side, per hfs_journal.c: durable journal `end` checkpoint never
 written, JOURNAL_RESET, kJIJournalNeedInitMask, journal invalid, or
 lastMountedVersion != kHFSJMountVersion.
+
+## 148. The 19:35 panic explained: the old poke corrupted vcbSigWord
+
+hfs-366.70.1 hfs.h declares, in this order:
+
+    u_int16_t vcbSigWord;              /* 0xB0 */
+    bool      hfs_header_dirty;        /* 0xB2 */
+    bool      hfs_header_minor_change; /* 0xB3 */
+    u_int32_t vcbAtrb;                 /* 0xB4 */
+
+The removed legacy block did `word@0xB0 |= 0x00010100`, i.e. it set bit 8 of
+vcbSigWord (0x482B 'H+' -> 0x492B) as well as +0xB2.  The run's own log shows
+it: `dirty SET b0 0x0000492b` - the signature was already 0x492B before the
+dirty byte was ever set.  `sync()` then entered hfs_flushvolumeheader with a
+bogus signature, took the wrong path and panicked (phone rebooted by itself).
+
+That also explains why only this one run panicked: it is the first boot in
+which the legacy block's `*(hfsmp+0x30)==mp` validation happened to succeed,
+so the corrupting write actually executed.
+
+Fixes now in the payload:
+
+- the whole legacy block is deleted (blind vcbAtrb scan, 0xdeadbeef probe,
+  0x00010100 mask);
+- the dirty write is `word@0xB0 |= 0x00010000` only, preserving vcbSigWord;
+- before touching the header the signature is checked and the run refuses to
+  flush anything unless vcbSigWord is 0x482B (HFS+) or 0x4244 (HFS);
+- run markers `phase1-marker`, `pre-sync`, `post-sync` bracket the step that
+  panicked.
+
+Earlier boots that did not run the legacy block did `dirty 1 -> 0` through
+`sync()` without panicking, so the remaining path is proven; the panic was a
+direct consequence of the corrupted signature word.

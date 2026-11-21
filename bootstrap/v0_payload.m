@@ -1080,180 +1080,6 @@ int tessera_run(unsigned char *data, unsigned len)
         tf_mlog(mu);
     }
 
-    /* Manual upgrade, offsets straight from hfsmount (hfs.h):
-         hfs_flags   0x00  bit0 HFS_READ_ONLY, 0x80000 HFS_RDONLY_DOWNGRADE
-         hfs_mp      0x30  -> struct mount (validation)
-         vcbAtrb     0xb8  bit 0x100 kHFSVolumeUnmountedMask
-       The unmounted bit is why writes are thrown away at boot: the volume is
-       never marked clean, so the journal is not replayed. */
-    {
-        uint32_t hfsmp2 = 0, fl = 0, atrb = 0, hmp = 0;
-        if (mp) kvread32(tp, mp + 0x8b4, &hfsmp2);
-        if (hfsmp2 >= 0x80000000u) {
-            kvread32(tp, hfsmp2 + 0x30, &hmp);
-            if (hmp != mp) hfsmp2 = 0;
-        }
-        if (hfsmp2) {
-            kvread32(tp, hfsmp2, &fl);
-            /* Diagnostic: is +0xb4 a live field (write sticks) or a copy
-               (write re-appears), and is the page writable at all? */
-            {
-                uint32_t p0 = 0, p4 = 0, p8 = 0, pc = 0;
-                kvread32(tp, hfsmp2 + 0xb0, &p0);
-                kvread32(tp, hfsmp2 + 0xb4, &p4);
-                kvread32(tp, hfsmp2 + 0xb8, &p8);
-                kvread32(tp, hfsmp2 + 0xbc, &pc);
-                char bl[200];
-                snprintf(bl, sizeof bl, "diag PRE  b0=%08x b4=%08x b8=%08x bc=%08x",
-                         (unsigned)p0, (unsigned)p4, (unsigned)p8, (unsigned)pc);
-                tf_mlog(bl);
-                kvwrite32(tp, hfsmp2 + 0xb4, 0x00002000u);
-                uint32_t r4 = 0;
-                kvread32(tp, hfsmp2 + 0xb4, &r4);
-                kvwrite32(tp, hfsmp2 + 0xb8, 0xdeadbeefu);
-                uint32_t r8 = 0;
-                kvread32(tp, hfsmp2 + 0xb8, &r8);
-                kvwrite32(tp, hfsmp2 + 0xb8, p8);   /* restore */
-                uint32_t r4b = 0;
-                kvread32(tp, hfsmp2 + 0xb4, &r4b);
-                snprintf(bl, sizeof bl, "diag W b4->%08x b8->%08x b4again=%08x",
-                         (unsigned)r4, (unsigned)r8, (unsigned)r4b);
-                tf_mlog(bl);
-            }
-            /* one-shot struct dump for offline analysis (read-only) */
-            {
-                char dl[200];
-                snprintf(dl, sizeof dl, "DUMP hfsmp=0x%x mp=0x%x", hfsmp2, mp);
-                tf_mlog(dl);
-                for (uint32_t o = 0; o < 0x300; o += 16) {
-                    char line[200]; int n = 0;
-                    n += snprintf(line + n, sizeof line - n, "D%03x:", o);
-                    for (uint32_t k = 0; k < 16; k += 4) {
-                        uint32_t v = 0;
-                        kvread32(tp, hfsmp2 + o + k, &v);
-                        n += snprintf(line + n, sizeof line - n, " %08x", v);
-                    }
-                    tf_mlog(line);
-                }
-                tf_mlog("DUMP end");
-            }
-            char vl[200];
-            /* Read the on-disk volume header to learn the real attribute
-               value, then find the same word inside the hfsmount.  That
-               locates vcbAtrb without guessing an offset. */
-            unsigned char vh[512];
-            uint32_t atrb_disk = 0;
-            int dfd = open("/dev/disk0s1s1", O_RDONLY);
-            if (dfd >= 0) {
-                if (pread(dfd, vh, 512, 1024) == 512) {
-                    atrb_disk = (uint32_t)vh[4] | ((uint32_t)vh[5] << 8) |
-                                ((uint32_t)vh[6] << 16) | ((uint32_t)vh[7] << 24);
-                }
-                close(dfd);
-            }
-            snprintf(vl, sizeof vl, "hfs: disk atrb=0x%08x sig=%02x%02x", (unsigned)atrb_disk, vh[0], vh[1]);
-            tf_mlog(vl);
-            uint32_t at_off = 0, at_val = 0;
-            for (uint32_t off = 0x08; off < 0x400; off += 4) {
-                uint32_t v = 0;
-                if (kvread32(tp, hfsmp2 + off, &v) != 0) continue;
-                if (atrb_disk && (v == atrb_disk || v == (atrb_disk & ~0x100u))) {
-                    if (!at_off) { at_off = off; at_val = v; }
-                    snprintf(vl, sizeof vl, "hfs: atrb match@0x%x=0x%08x", off, v);
-                    tf_mlog(vl);
-                }
-            }
-            if (!at_off) { at_off = 0xb4; at_val = 0; kvread32(tp, hfsmp2 + 0xb4, &at_val); }
-            if (at_off) {
-                /* clear every lock/clean bit: software lock 0x8000, unmounted
-                   0x100, hardware lock 0x1 - the volume must not be locked or
-                   HFS treats it as read-only even with MNT_RDONLY cleared. */
-                kvwrite32(tp, hfsmp2 + at_off, at_val & ~(0x8000u | 0x100u | 0x1u));
-                uint32_t nv = 0;
-                kvread32(tp, hfsmp2 + at_off, &nv);
-                snprintf(vl, sizeof vl, "hfs: atrb@0x%x -> 0x%08x", at_off, nv);
-                tf_mlog(vl);
-            } else {
-                tf_mlog("hfs: no attribute word found");
-            }
-            kvwrite32(tp, hfsmp2, fl & ~(1u | 0x80000u));
-            /* hfs_header_dirty (0xb2) / minor_change (0xb3): make HFS flush the
-               volume header, including the clean bit, on the next sync. */
-            {
-                uint32_t hd = 0;
-                kvread32(tp, hfsmp2 + 0xb0, &hd);
-                hd |= 0x00010100u;                 /* bytes b2 and b3 */
-                kvwrite32(tp, hfsmp2 + 0xb0, hd);
-            }
-            uint32_t fl2 = 0;
-            kvread32(tp, hfsmp2, &fl2);
-            snprintf(vl, sizeof vl, "hfs: flags 0x%x -> 0x%x", fl, fl2);
-            tf_mlog(vl);
-        } else {
-            tf_mlog("hfs: hfsmount not found");
-        }
-    }
-
-    /* Fallback: HFS's own flag, in case the VFS update was refused. */
-    /* No mount(2) call at all: HFS's update path reads `data` as a struct and
-       is fragile, and the gate that actually blocks writes is not the VFS flag
-       but HFS's own HFS_READ_ONLY.  struct mount.mnt_data is at 0x8b8
-       (mnt_vfsstat is 0x868 bytes and sits after mnt_maxsymlinklen at 0x48),
-       and struct hfsmount starts with hfs_flags; bit 0 is HFS_READ_ONLY. */
-    {
-        uint32_t mf0 = 0;
-        if (mp) kvread32(tp, mp + 0x38, &mf0);
-        if (mp) kvwrite32(tp, mp + 0x38, mf0 & ~1u);          /* ~MNT_RDONLY */
-        { char l0[96]; snprintf(l0, sizeof l0, "mnt_flag 0x%08x -> rw", (unsigned)mf0); tf_mlog(l0); }
-
-        uint32_t hfsmp = 0;
-        uint32_t cand = 0;
-        if (mp) kvread32(tp, mp + 0x8b4, &cand);   /* struct mount.mnt_data */
-        if (cand >= 0x80000000u) {
-            uint32_t hmp = 0;
-            kvread32(tp, cand + 0x30, &hmp);       /* hfsmount.hfs_mp */
-            if (hmp != mp) {
-                char lb[96];
-                snprintf(lb, sizeof lb, "mnt_data=0x%x hfs_mp=0x%x mismatch", cand, hmp);
-                tf_mlog(lb);
-                cand = 0;
-            }
-        }
-        for (uint32_t off = 0x700; off <= 0xa00 && mp && !cand; off += 4) {
-            uint32_t p = 0;
-            if (kvread32(tp, mp + off, &p) != 0 || p < 0x80000000u) continue;
-            uint32_t blk = 0, fl = 0, cnt = 0;
-            if (kvread32(tp, p, &fl) != 0) continue;
-            kvread32(tp, p + 4, &blk);
-            kvread32(tp, p + 8, &cnt);
-            if ((blk == 0x200 || blk == 0x400 || blk == 0x800 || blk == 0x1000) && cnt > 1000) {
-                hfsmp = p;
-                { char l1[128]; snprintf(l1, sizeof l1, "hfsmp@0x%x=0x%x flags=0x%x", off, p, fl); tf_mlog(l1); }
-                break;
-            }
-        }
-        if (!hfsmp && cand >= 0x80000000u) {
-            uint32_t blk = 0, cnt = 0;
-            kvread32(tp, cand + 4, &blk);
-            kvread32(tp, cand + 8, &cnt);
-            { char l2[128]; snprintf(l2, sizeof l2, "mnt_data=0x%x blk=0x%x cnt=%u", cand, blk, cnt); tf_mlog(l2); }
-            if ((blk == 0x200 || blk == 0x400 || blk == 0x800 || blk == 0x1000)) hfsmp = cand;
-        }
-        if (hfsmp) {
-            uint32_t fl = 0;
-            kvread32(tp, hfsmp, &fl);
-            { char l3[96]; snprintf(l3, sizeof l3, "hfs_flags=0x%x", fl); tf_mlog(l3); }
-            if (fl & 1u) {
-                kvwrite32(tp, hfsmp, fl & ~1u);
-                uint32_t nf = 0;
-                kvread32(tp, hfsmp, &nf);
-                { char l4[96]; snprintf(l4, sizeof l4, "hfs: HFS_READ_ONLY cleared -> 0x%x", nf); tf_mlog(l4); }
-            }
-        } else {
-            tf_mlog("hfs: hfsmount not found");
-        }
-    }
-
     /* ---- persistence: set hfs_header_dirty, then let sync() flush ----
        Verified against the 10.3.3 kernelcache + hfs-366.70.1:
          hfsmount+0xB2 hfs_header_dirty        hfsmount+0xB3 minor_change
@@ -1304,6 +1130,12 @@ int tessera_run(unsigned char *data, unsigned len)
     if (dmp) kvread32(tp, dmp + 8, &dbc);
     {
         char dl[220];
+        struct statfs sfs;
+        memset(&sfs, 0, sizeof sfs);
+        if (statfs("/", &sfs) == 0) {
+            snprintf(dl, sizeof dl, "fs /: from=%s flags=0x%x", sfs.f_mntfromname, sfs.f_flags);
+            tf_mlog(dl);
+        }
         if (dmp && (dbs == 512 || dbs == 1024 || dbs == 2048 || dbs == 4096) && dbc > 1000) {
             kvread32(tp, dmp, &dfl);
             if (dfl & 1u) { kvwrite32(tp, dmp, dfl & ~1u); dfl &= ~1u; }
@@ -1315,8 +1147,17 @@ int tessera_run(unsigned char *data, unsigned len)
                      dmp, dbs, dbc, dfl, dat, djn);
             tf_mlog(dl);
             kvread32(tp, dmp + 0xb0, &dw0);
-            kvwrite32(tp, dmp + 0xb0, dw0 | 0x00010000u);   /* +0xB2 = dirty */
-            kvread32(tp, dmp + 0xb0, &dw1);
+            /* +0xB0 is vcbSigWord: 0x482B HFS+ or 0x4244 HFS.  If it is not
+               one of those, the header is already corrupt and flushing it
+               takes the wrong path (that is what panicked at 19:35). */
+            if ((dw0 & 0xffffu) != 0x482bu && (dw0 & 0xffffu) != 0x4244u) {
+                snprintf(dl, sizeof dl, "dirty: REFUSE vcbSigWord=0x%04x", dw0 & 0xffffu);
+                tf_mlog(dl);
+                dmp = 0;
+            } else {
+                kvwrite32(tp, dmp + 0xb0, dw0 | 0x00010000u);   /* +0xB2 = dirty */
+            }
+            if (dmp) kvread32(tp, dmp + 0xb0, &dw1);
             snprintf(dl, sizeof dl, "dirty SET b0 0x%08x -> 0x%08x dirty=%u minor=%u disk_atrb=0x%08x",
                      dw0, dw1, (dw1 >> 16) & 0xffu, (dw1 >> 24) & 0xffu, dsk0);
             tf_mlog(dl);
@@ -1347,9 +1188,12 @@ int tessera_run(unsigned char *data, unsigned len)
              er, g_untar_errors, g_untar_fsync_errors, st3, t2);
     tf_mlog(line);
     tf_write("/var/root/.tessera-phase1", "1\n", 2, 0644);
+    tf_mlog("phase1-marker");
 
     errno = 0;
+    tf_mlog("pre-sync");
     sync();
+    tf_mlog("post-sync");
     {
         uint32_t f2 = 0, w2 = 0, a2 = 0;
         if (dmp) kvread32(tp, dmp, &f2);
