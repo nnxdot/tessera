@@ -7063,3 +7063,44 @@ The two remaining levers are both kernel-level:
 
 (1) is the cleaner one and uses machinery already proven on this device
 (physmap + kernel text writes + `kvtophys`).
+
+## 143. hfs_sync disassembled: the read-only early-out, and why a patch is risky
+
+`vfs_sync` for HFS was found through the vfstable (`kbase+0x3e9c6c` ->
+`vfc_vfsops` -> ops[6]) and its first 2 KB dumped with `tfp0`
+(`/var/mobile/Media/sync.bin`).  Entry:
+
+    push {r4,r5,r6,r7,lr} ... mov r6,r0 ; r4 = VFSTOHFS(mp)
+    0038  ldr  r0,[r4]            ; hfs_flags
+    003a  tst  r0,#0x40000
+    003e  bne  0x46               ; -> early out (unlock, return 0)
+    0040  ldr  r1,[r4,#0x484]
+    0044  cbz  r1,0x6e
+    0046  ... unlock, return 0
+    006e  tst  r0,#1              ; HFS_READ_ONLY
+    0072  bne  0x280              ; -> skip the whole sync
+    ...
+
+So `hfs_sync` returns without doing anything when `hfs_flags & HFS_READ_ONLY`
+is set - exactly the flag we clear, so this is *not* why our sync is a no-op.
+Deeper in the function the journal/transaction work begins (transaction lists at
++0x430/+0x438, journal object at +0x43c, calls into the journal and
+`buf_meta_bread`-style helpers), and the volume-header flush is one of those
+calls.
+
+Patching this blind is not sensible: the function interleaves journal
+checkpointing, transaction commit and VH flush, and a wrong patch here can
+corrupt the volume (the one outcome that costs a restore).  The remaining work
+is to identify the VH-flush call precisely (it is one of the negative `bl`
+targets around 0x14a-0x160) and decide between:
+
+1. calling it directly with a minimal stub (needs a kernel-call primitive we do
+   not have yet);
+2. patching the condition that skips it;
+3. or going back to the device-open route and patching `bdevopen`'s FREAD, which
+   affects the next boot only if the patch can be made persistent - it cannot,
+   so this route requires the VH dirty bit on disk, which is EBUSY to us.
+
+State at the end of this session: mount succeeds, writes are accepted and
+verified, nothing survives a reboot, and the remaining fix is a kernel patch
+inside HFS's sync/flush path that needs the HFS 3789 sources to do safely.
