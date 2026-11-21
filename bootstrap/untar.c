@@ -246,8 +246,21 @@ int extract_tgz(const char *archive, const char *dst)
                         unsigned chunk = left > sizeof buf ? (unsigned)sizeof buf : (unsigned)left;
                         int r = gzread(gz, buf, chunk);
                         if (r <= 0) break;
-                        if (write_all(fd, buf, (size_t)r) != 0) break;
+                        if (write_all(fd, buf, (size_t)r) != 0) {
+                            g_untar_errors++;
+                            syslog(LOG_NOTICE, "write %s: %s\n", path, strerror(errno));
+                            break;
+                        }
                         left -= (unsigned)r;
+                    }
+                    /* report the size actually on the file */
+                    {
+                        off_t sz = lseek(fd, 0, SEEK_END);
+                        if (sz < 0 || (unsigned long long)sz != size) {
+                            g_untar_errors++;
+                            syslog(LOG_NOTICE, "short %s: %lld/%llu\n", path,
+                                   (long long)sz, (unsigned long long)size);
+                        }
                     }
                     if (fsync(fd) != 0) {
                         g_untar_fsync_errors++;

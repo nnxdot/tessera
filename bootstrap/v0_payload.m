@@ -900,29 +900,37 @@ int tessera_run(unsigned char *data, unsigned len)
         uint32_t mf0 = 0, mk0 = 0;
         if (mp) kvread32(tp, mp + 0x38, &mf0);
         if (mp) kvread32(tp, mp + 0x3c, &mk0);
-        if (mp) kvwrite32(tp, mp + 0x38, (mf0 & ~1u) & ~0x4000u);
-        if (mp) kvwrite32(tp, mp + 0x3c, mk0 & ~(0x800u | 0x04000000u));
+        /* Keep MNT_RDONLY: mount_common only performs the rw upgrade (and the
+           d_open(FREAD|FWRITE)) when the mount is still read-only and it can
+           set MNTK_WANTRDWR.  Clear only MNT_ROOTFS (SECURE_KERNEL gate) and
+           MNTK_TYPENAME_OVERRIDE (else EPERM). */
+        if (mp) kvwrite32(tp, mp + 0x38, mf0 & ~0x4000u);
+        if (mp) kvwrite32(tp, mp + 0x3c, mk0 & ~0x800u);
         /* data == NULL first (HFS skips the copyin); then the struct with an
            inline fspec, on the stack so its mapping never depends on image
            padding. */
-        /* fstype/path on the stack: string literals in the mapped image have
-           made copyin fail with EFAULT before. */
+        /* mount_common: copyin first word as char *devpath, namei() it, then
+           pass everything after it to VFS_MOUNT as the fs args.  Use a large
+           buffer and an image-resident path so neither copyin can run off the
+           end of a stack frame. */
         char fst[4]; fst[0] = 'h'; fst[1] = 'f'; fst[2] = 's'; fst[3] = 0;
         char pp[2];  pp[0] = '/'; pp[1] = 0;
-        char args[0x600];
-        memset(args, 0, sizeof args);
-        strcpy(args, "/dev/disk0s1s1");
-        tf_mlog("up1: pre-mount null");
+        static char devstr[] = "/dev/disk0s1s1";
+        static char big[0x1000];
+        memset(big, 0, sizeof big);
+        *(char **)big = devstr;                 /* devpath, then zeroed args */
         errno = 0;
-        int mr = mount(fst, pp, MNT_UPDATE, NULL);
+        int mr = mount(fst, pp, MNT_UPDATE, big);
         int me = errno;
-        { char m0[120]; snprintf(m0, sizeof m0, "up1: mount(null) r=%d errno=%d", mr, me); tf_mlog(m0); }
+        { char m0[140]; snprintf(m0, sizeof m0, "up1: A(devptr+args) r=%d errno=%d", mr, me); tf_mlog(m0); }
         if (mr != 0) {
-            tf_mlog("up1: pre-mount fspec");
             errno = 0;
-            mr = mount(fst, pp, MNT_UPDATE, args);
-            me = errno;
-        }
+            int mr2 = mount(fst, pp, MNT_UPDATE, devstr);   /* string as data */
+            int me2 = errno;
+            char m1[140]; snprintf(m1, sizeof m1, "up1: B(string) r=%d errno=%d", mr2, me2); tf_mlog(m1);
+            if (mr2 == 0) { mr = 0; me = 0; }
+        }        { char m0[120]; snprintf(m0, sizeof m0, "up1: mount(null) r=%d errno=%d", mr, me); tf_mlog(m0); }
+        if (mr != 0) tf_mlog("up1: mount failed");
         uint32_t mf1 = 0, mk1 = 0;
         if (mp) { kvread32(tp, mp + 0x38, &mf1); kvread32(tp, mp + 0x3c, &mk1); }
         char mu[180];
@@ -1028,6 +1036,14 @@ int tessera_run(unsigned char *data, unsigned len)
                 tf_mlog("hfs: no attribute word found");
             }
             kvwrite32(tp, hfsmp2, fl & ~(1u | 0x80000u));
+            /* hfs_header_dirty (0xb2) / minor_change (0xb3): make HFS flush the
+               volume header, including the clean bit, on the next sync. */
+            {
+                uint32_t hd = 0;
+                kvread32(tp, hfsmp2 + 0xb0, &hd);
+                hd |= 0x00010100u;                 /* bytes b2 and b3 */
+                kvwrite32(tp, hfsmp2 + 0xb0, hd);
+            }
             uint32_t fl2 = 0;
             kvread32(tp, hfsmp2, &fl2);
             snprintf(vl, sizeof vl, "hfs: flags 0x%x -> 0x%x", fl, fl2);
@@ -1119,7 +1135,54 @@ int tessera_run(unsigned char *data, unsigned len)
     tf_mlog(line);
     tf_write("/var/root/.tessera-phase1", "1\n", 2, 0644);
 
-    sync(); sleep(3); reboot(0);
+    sync(); sleep(1);
+
+    /* Final step: mark the volume dirty ON DISK (clear kHFSVolumeUnmountedMask
+       0x100 in the big-endian volume header at byte 1024).  A journaled volume
+       is only replayed at mount when it was not cleanly unmounted, so this is
+       what makes the transactions we just wrote get replayed at next boot. */
+    {
+        int dfd = open("/dev/disk0s1s1", O_RDWR);
+        char vl[200];
+        if (dfd < 0) {
+            snprintf(vl, sizeof vl, "vh: open O_RDWR failed errno=%d", errno);
+            tf_mlog(vl);
+        } else {
+            unsigned char vh[512];
+            ssize_t r = pread(dfd, vh, 512, 1024);
+            snprintf(vl, sizeof vl, "vh: read=%d errno=%d", (int)r, errno);
+            tf_mlog(vl);
+            if (r == 512) {
+                uint32_t at = ((uint32_t)vh[4] << 24) | ((uint32_t)vh[5] << 16) |
+                              ((uint32_t)vh[6] << 8) | (uint32_t)vh[7];
+                snprintf(vl, sizeof vl, "vh: sig=%02x%02x atrb=0x%08x",
+                         vh[0], vh[1], (unsigned)at);
+                tf_mlog(vl);
+                at &= ~0x100u;
+                vh[4] = (unsigned char)(at >> 24);
+                vh[5] = (unsigned char)(at >> 16);
+                vh[6] = (unsigned char)(at >> 8);
+                vh[7] = (unsigned char)at;
+                errno = 0;
+                ssize_t w = pwrite(dfd, vh, 512, 1024);
+                int we = errno;
+                snprintf(vl, sizeof vl, "vh: write=%d errno=%d", (int)w, we);
+                tf_mlog(vl);
+                if (w == 512) {
+                    unsigned char chk[8];
+                    if (pread(dfd, chk, 8, 1024) == 8) {
+                        uint32_t a2 = ((uint32_t)chk[4] << 24) | ((uint32_t)chk[5] << 16) |
+                                      ((uint32_t)chk[6] << 8) | (uint32_t)chk[7];
+                        snprintf(vl, sizeof vl, "vh: readback atrb=0x%08x", (unsigned)a2);
+                        tf_mlog(vl);
+                    }
+                }
+            }
+            close(dfd);
+        }
+    }
+
+    sleep(1); reboot(0);
     while (1) sleep(1);
     return 0;
 }

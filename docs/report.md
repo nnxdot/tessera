@@ -6989,3 +6989,46 @@ Next session is a single investigation with a clear target:
 4. if mount remains impossible, the fallback is a kernel-text patch: patch the
    `FREAD` check in `bdevopen`/`hfs_mountfs` (we have physmap + text writes, and
    the exact syscall disassembly of mount(2) from the 8 MB dump).
+
+## 141. mount(MNT_UPDATE) now succeeds - and the extraction after it panics
+
+The decisive fix, read out of the kernel source: only clear MNT_ROOTFS and
+MNTK_TYPENAME_OVERRIDE, and **leave MNT_RDONLY set**.  `mount_common` upgrades
+only when the mount is still read-only:
+
+    } else if ((mp->mnt_flag & MNT_RDONLY) &&
+               (mp->mnt_kern_flag & MNTK_WANTRDWR) && (device_vnode = mp->mnt_devvp)) {
+        ... bdevsw[maj].d_open(dev, FREAD | FWRITE, S_IFBLK, p);
+    }
+
+Clearing MNT_RDONLY ourselves (all earlier attempts) skipped that branch, which
+is why mount returned 0 and did nothing.  With the flag left set and the
+argument layout taken from HFS's `vfstable` (`VFC_VFSLOCALARGS` is set, so
+`data` is `{ char *devpath; <fs args> }` - verified from the 8 MB dump:
+`vfsflags = 0x161b2`), the call succeeds and mount_common clears MNT_RDONLY:
+
+    up1: A(devptr+args) r=0 errno=0
+    up1: mount r=0 errno=0 mf=0x04809008 mk=0x80590000
+
+The extractor was also lying about errors: `write_all()` failures were not
+counted and file sizes were never checked.  Both are now accounted for and the
+file set does land (`phase1 rc=0 errs=0`, no write/short errors).
+
+Immediately after that, the latest run panicked during the extraction:
+
+    kernel abort type 4 fault_type=0x1 fault_addr=0xccb54000 r2=0x00000dfe
+
+i.e. a ~3.5 KB write into a bad address while writing files onto the
+freshly-upgraded volume - most likely a stale buffer-cache/journal interaction
+from remounting a live, dirty rootfs and writing 6.5 MB immediately after.
+
+Next session, in this order:
+
+1. After the successful mount, write ONE small file, `sync`, reboot (no bulk
+   extraction).  That isolates durability from the panic and answers "do writes
+   survive" cheaply.
+2. If the single file survives: extract in small batches with a `sync` between
+   them, or write to a staging directory under /var and copy in.
+3. If it panics even for one file, the remount itself is unsafe on a live
+   rootfs; the alternative is the kernel-text route (patch the FREAD check in
+   bdevopen so the boot-time device vnode is writable without a remount).
