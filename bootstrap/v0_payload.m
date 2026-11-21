@@ -16,6 +16,7 @@
 #import "offsets.h"
 
 extern char **environ;
+#define TESSERA_ONE_FILE 1
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
 mach_port_t g_tfp0 = MACH_PORT_NULL;
@@ -1120,8 +1121,11 @@ int tessera_run(unsigned char *data, unsigned len)
        remount the rootfs rw and sync so the dirty pages are journalled to
        the volume.  Doing 6.5 MB of HFS writes on a freshly remounted root
        is what killed the process last time. */
+    /* ONE_FILE_TEST: skip the bulk extraction so durability can be tested
+       without the 6.5 MB write burst that panicked the kernel. */
     g_untar_skip_danger = 1;
-    int er = extract_tgz(procyon_path, "/");
+    int er = 0;
+    if (!TESSERA_ONE_FILE) er = extract_tgz(procyon_path, "/");
     g_untar_skip_danger = 0;
     unlink(procyon_path);          /* 6.5 MB per run: do not fill the data partition */
     int st3 = access("/var/root/procyon/stage3.bin", F_OK);

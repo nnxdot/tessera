@@ -7032,3 +7032,34 @@ Next session, in this order:
 3. If it panics even for one file, the remount itself is unsafe on a live
    rootfs; the alternative is the kernel-text route (patch the FREAD check in
    bdevopen so the boot-time device vnode is writable without a remount).
+
+## 142. Definitive: even one 8-byte file does not survive, and the raw VH write is EBUSY
+
+Isolation test (no bulk extraction, one file):
+
+    run … procyon=0 loader=0 mark=-1 ->        (state at start)
+    up1: A(devptr+args) r=0 errno=0             (real mount_common upgrade)
+    phase1 rc=0 errs=0 stage3=0 loader->        (nothing extracted: ONE_FILE)
+    vh: open O_RDWR failed errno=16             (EBUSY: HFS owns the device)
+    … next boot: run … mark=-1                  (the 8-byte file is gone)
+
+So: mount_common really does take the upgrade branch and clear MNT_RDONLY, the
+8-byte write is accepted, sync runs - and the file is still absent after reboot.
+Marking the volume dirty on disk by hand is impossible while HFS holds the
+device (EBUSY).  HFS never flushes a dirty VH for this mount, so the journal -
+which does contain our transactions - is not replayed at boot.
+
+The two remaining levers are both kernel-level:
+
+1. **Make the boot mount writable from the start**: patch the `FREAD` argument
+   in `bdevopen`/`hfs_mountfs` (or the `ronly` computation in mount_common) via
+   the physical map, so the root device vnode is opened FREAD|FWRITE during
+   boot and the volume is never in the "mounted read-only" state at all.  This
+   is procyon's approach in spirit and needs no mount(2), no journal games and
+   no flag pokes.
+2. Force HFS to write its volume header: patch (or call) the flush path so the
+   on-disk `vcbAtrb` loses kHFSVolumeUnmountedMask; then the next boot replays
+   the journal and the files appear.
+
+(1) is the cleaner one and uses machinery already proven on this device
+(physmap + kernel text writes + `kvtophys`).
