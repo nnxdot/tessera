@@ -7104,3 +7104,63 @@ targets around 0x14a-0x160) and decide between:
 State at the end of this session: mount succeeds, writes are accepted and
 verified, nothing survives a reboot, and the remaining fix is a kernel patch
 inside HFS's sync/flush path that needs the HFS 3789 sources to do safely.
+
+## 144. Why nothing persisted: the dirty byte was never set, and the kernel's
+##      own write-upgrade cannot write the volume header
+
+Verified against the decompressed 10.3.3 kernelcache (armv7, static base
+0x80001000) and Apple's hfs-366.70.1 sources:
+
+    hfsmount + 0x0B2   hfs_header_dirty        (bool)
+    hfsmount + 0x0B3   hfs_header_minor_change (bool)
+    hfsmount + 0x0B4   vcbAtrb
+    hfsmount + 0x3BC   jnl
+    hfsmount + 0x480   hfs_syncers
+    hfsmount + 0x484   hfs_freeze_state
+    hfs_sync           0x8117DC48 (+1 = Thumb)
+    hfs_flushvolumeheader 0x811801C4 (+1)
+    hfs_flush          0x8118F7CC (+1)
+
+`IsVCBDirty(vcb)` is `hfs_header_minor_change || hfs_header_dirty` - NOT
+`vcbAtrb` (hfs.h:475).  `hfs_sync(mp, MNT_WAIT, ctx)` flushes the VH only when
+that is true:
+
+    8117ec1a  ldrb.w r0,[r5,#0xb3]      ; minor
+    8117ec20  ldrb.w r0,[r5,#0xb2]      ; dirty
+    8117ec28  cmp    r1,#1              ; waitfor == MNT_WAIT
+    8117ec30  bl     #0x811801c4        ; hfs_flushvolumeheader(hfsmp, 1)
+    8117ec3e  ldr.w  r0,[r5,#0x3bc]     ; if (hfsmp->jnl) hfs_flush(...)
+
+And `hfs_flushvolumeheader` starts by bailing out when HFS_READ_ONLY is set
+(hfs_vfsops.c:3731, `if (hfsmp->hfs_flags & HFS_READ_ONLY) return 0;`).
+
+Crucially, the kernel's own write-upgrade path (hfs_mountfs) does:
+
+    hfsmp->vcbAtrb &= ~kHFSVolumeUnmountedMask;      /* mark volume dirty */
+    retval = hfs_flushvolumeheader(hfsmp, HFS_FVH_WAIT);   /* <-- returns 0
+        silently, because HFS_READ_ONLY is still set here */
+    ...
+    hfsmp->hfs_flags &= ~HFS_READ_ONLY;              /* only now */
+
+so the on-disk VH keeps its "cleanly unmounted" bit after our remount, and the
+journal is never replayed.  This, not the remount itself, is the whole failure.
+
+Why our own dirty poke never happened: in the `tessera_run` diag block the
+hfsmount was validated with `*(hfsmp + 0x30) == mp`, that check failed, and the
+whole `if (hfsmp2)` block - including the +0xB2 poke - was skipped.  The logs
+show only the fallback line (`hfs: HFS_READ_ONLY cleared -> 0xa18034`), never
+`diag PRE` / `hfs: atrb@...`.  So `sync()` ran with IsVCBDirty false and did
+nothing, exactly as observed.
+
+Minimal fix to test (no kexec needed):
+
+1. hfsmp = *(rootmnt + 0x8b4)  (== _vfs_fsprivate, verified)
+   validate by +0x4 hfs_logical_block_size in {512,1024,2048,4096} and
+   +0x8 hfs_logical_block_count > 1000 - do NOT use +0x30.
+2. clear bit 0 of *(hfsmp) only if set (HFS_READ_ONLY).
+3. write marker file, fsync it.
+4. set *(u8*)(hfsmp + 0xB2) = 1  (read-modify-write the word at 0xB0 with
+   0x00010000 - the old mask 0x00010100 also clobbered +0xB1).
+5. sync();  log flags, dirty read-back, vcbAtrb.
+6. reboot; the marker should survive, because the VH is dirty on disk and the
+   journal now gets replayed.
