@@ -7388,3 +7388,39 @@ hfsmp.
 This panic also proves the trap primitive itself works: the fake vtable slot
 reached the gadget, the member call dispatched, and hfs_sync was executing with
 the arguments we set.
+
+## 152. The last layer, measured: the journal's first write fails and HFS
+##      invalidates it, so every later transaction is EINVAL
+
+Run at 21:58 (?n=14), kexec trap confirmed working (slot probe 0x47702000,
+ctx valid).  Measured journal state around the flush calls:
+
+    before:  J=0x805fe200  fl=0x00200000 (only JOURNAL_USE_UNMAP)
+             ab=0 aio=0 err=0 cur_tr=0x81c94268 act=0 nested=0
+             H=0x8067d000 magic=0x4A4E4C78 start=0x6E000 end=0x6E000
+             size=0x800000 seq=0xCC2169
+    after hfs_sync(mount, MNT_WAIT, ctx):
+             fl=0x00220000 (JOURNAL_INVALID set) ab=1
+             cur_tr=0x81c95d90, start/end unchanged
+             hfs_sync returned 22; hfs_flushvolumeheader returned 22 (its
+             hfs_start_transaction sees JOURNAL_INVALID and maps it to EINVAL);
+             hfs_flush(META) -1; hfs_flush(CACHE) 0.
+
+So the very first journal write fails, finish_end_transaction takes its
+bad_journal path (-1, sets flush_aborted and JOURNAL_INVALID), and everything
+afterwards fails with EINVAL.  start==end means nothing is replayable at boot,
+which is why no file ever survived.
+
+Also disproved two theories of mine: vcbAtrb 0x80002000 is
+kHFSUnusedNodeFixMask + journaled (NOT a software lock; 0x8000 is bit 13, not
+bit 31), and the 19:21/19:24 syncs that "worked" had a corrupted signature and
+still cleared dirty - the correlation was coincidence.
+
+Symbols available in the kernelcache for the next test:
+    _buf_meta_bread  _buf_bwrite  _buf_brelse  _buf_dataptr  _buf_getblk
+    _vnode_open
+so the device's writability can be tested from the kernel: read the block that
+contains the volume header, write it back unchanged with buf_bwrite, and check
+the return.  A zero return proves VNOP_STRATEGY writes reach the device and the
+failure is journal logic; an error proves the device vnode is still read-only
+and the mount upgrade never reopened it for write.
