@@ -1158,7 +1158,12 @@ int tessera_run(unsigned char *data, unsigned len)
        on disk and the journal is never replayed at boot.  Set the dirty byte
        ourselves, after the upgrade, and sync. */
     {
-        int mfd = open("/usr/.tessera-persist", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        /* A brand-new name guarantees a fresh catalog-entry transaction: the
+           previous attempts' in-memory transactions were aborted by the
+           journal failure, and O_TRUNC on an existing file need not touch the
+           catalog. */
+        unlink("/usr/.tessera-persist");
+        int mfd = open("/usr/.tessera-persist", O_CREAT | O_EXCL | O_WRONLY, 0644);
         char ml[160];
         if (mfd < 0) {
             snprintf(ml, sizeof ml, "mark: open failed errno=%d", errno);
@@ -1170,7 +1175,7 @@ int tessera_run(unsigned char *data, unsigned len)
             int mf = fsync(mfd);
             int mfe = errno;
             close(mfd);
-            snprintf(ml, sizeof ml, "mark write=%d errno=%d fsync=%d errno=%d",
+            snprintf(ml, sizeof ml, "mark create/write=%d errno=%d fsync=%d errno=%d",
                      (int)mw, mwe, mf, mfe);
         }
         tf_mlog(ml);
@@ -1295,29 +1300,30 @@ int tessera_run(unsigned char *data, unsigned len)
        flush, so reboot(0) can outrun it.  Call the same kernel functions
        directly (verified addresses) to force and observe the commit. */
     if (dmp) {
-        char kl[220];
+        char kl[240];
         vh_disk_log("pre");
         journal_log(tp, dmp, "pre");
         int kx = kx_init(tp, (uint32_t)kb);
         if (kx == 0) {
             uint32_t ks = kslide_of(kb);
             uint32_t ctx = kx_call(ks + 0x8011307fu, 1, 0, 0, 0, 0, 0, 0);
-            snprintf(kl, sizeof kl, "kx: ctx=0x%x", ctx);
+            uint32_t J = 0;
+            kvread32(tp, dmp + 0x3bc, &J);
+            snprintf(kl, sizeof kl, "kx: ctx=0x%x J=0x%x", ctx, J);
             tf_mlog(kl);
-            if (ctx >= 0x80000000u) {
-                uint32_t w = 0;
-                kvread32(tp, dmp + 0xb0, &w);
-                kvwrite32(tp, dmp + 0xb0, w | 0x00010000u);   /* dirty again */
-                uint32_t r1 = kx_call(ks + 0x8117dc49u, mp, 1, ctx, 0, 0, 0, 0); /* hfs_sync */
-                journal_log(tp, dmp, "post-sync");
-                uint32_t rv = kx_call(ks + 0x811801c5u, dmp, 1, 0, 0, 0, 0, 0); /* flushvolumeheader(WAIT) */
-                uint32_t r2 = kx_call(ks + 0x8118f7cdu, dmp, 1, 0, 0, 0, 0, 0); /* JOURNAL_META */
-                journal_log(tp, dmp, "post-meta");
-                uint32_t r3 = kx_call(ks + 0x8118f7cdu, dmp, 3, 0, 0, 0, 0, 0); /* CACHE */
-                journal_log(tp, dmp, "post-cache");
-                snprintf(kl, sizeof kl, "kx: sync=%u vh=%u meta=%u cache=%u",
-                         r1, rv, r2, r3);
+            if (ctx >= 0x80000000u && J >= 0x80000000u) {
+                /* Mirror hfs_flush(): take the global lock shared, then
+                   journal_flush(J, JOURNAL_WAIT_FOR_IO|JOURNAL_FLUSH_FULL=3).
+                   This commits the pending cur_tr (the catalog entry for our
+                   file) without hfs_sync's vnode_iterate, which is what
+                   failed and invalidated the journal in earlier runs. */
+                uint32_t lk = kx_call(ks + 0x8118ec41u, dmp, 1, 0, 0, 0, 0, 0);
+                uint32_t fl = kx_call(ks + 0x81167369u, J, 3, 0, 0, 0, 0, 0);
+                uint32_t ul = kx_call(ks + 0x8118eb59u, dmp, 0, 0, 0, 0, 0, 0);
+                snprintf(kl, sizeof kl, "kx: lock=%u journal_flush3=%u unlock=%u",
+                         lk, fl, ul);
                 tf_mlog(kl);
+                journal_log(tp, dmp, "post-flush");
             }
             kx_term();
         } else {
@@ -1374,7 +1380,12 @@ int tessera_run(unsigned char *data, unsigned len)
         }
     }
 
-    sleep(1); reboot(0);
+    /* RB_NOSYNC: a normal reboot(0) would run sync() + vfs_unmountall(),
+       re-entering the HFS path that invalidates the journal right after our
+       flush.  With the journal already committed, skip it. */
+    tf_mlog("reboot RB_NOSYNC");
+    sleep(1);
+    reboot(4);
     while (1) sleep(1);
     return 0;
 }

@@ -7424,3 +7424,38 @@ contains the volume header, write it back unchanged with buf_bwrite, and check
 the return.  A zero return proves VNOP_STRATEGY writes reach the device and the
 failure is journal logic; an error proves the device vnode is still read-only
 and the mount upgrade never reopened it for write.
+
+## 153. Direct journal commit instead of hfs_sync (and RB_NOSYNC to keep it)
+
+Found from hfs_flush's code (0x8118F7CC), not from symbols:
+
+    journal_flush       0x81167368 (+1 thumb)
+    hfs_lock_global     0x8118EC40 (+1)
+    hfs_unlock_global   0x8118EB58 (+1)
+
+hfs_flush does exactly: hfs_lock_global(hfsmp, 1); if (hfsmp->jnl)
+journal_flush(hfsmp->jnl, options); hfs_unlock_global(hfsmp).
+
+New run sequence (tessera_run):
+
+  1. unlink + O_CREAT|O_EXCL /usr/.tessera-persist, write 8 bytes, fsync
+     (a fresh name guarantees a new catalog-entry transaction; the old
+     transactions were aborted by the journal failure)
+  2. J = *(hfsmp+0x3BC); log flags/ab/cur_tr/start/end
+  3. kexec hfs_lock_global(hfsmp, 1)
+  4. kexec journal_flush(J, 3)   (JOURNAL_WAIT_FOR_IO|JOURNAL_FLUSH_FULL)
+  5. kexec hfs_unlock_global(hfsmp)
+  6. log the journal again
+  7. reboot(4)  -- RB_NOSYNC
+
+Why reboot(4): a normal reboot(0) runs sync() + vfs_unmountall(), which
+re-enters the HFS path that fails and would poison the journal right after a
+successful flush.  RB_NOSYNC leaves the committed journal as the only
+persistent record, which is what boot replay consumes.
+
+Notes from review: journal_flush returns 0 on its normal exit even if the
+internal end_transaction/ioctl failed, so the journal flags (INVALID,
+flush_aborted), cur_tr and start/end afterwards are the real result.  A
+nonempty cur_tr matters (an empty reusable transaction has nothing to
+commit).  The clean-unmount bit is not required for replay; journal_open
+replays when the on-disk header has start != end.
