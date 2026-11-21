@@ -1308,7 +1308,7 @@ int tessera_run(unsigned char *data, unsigned len)
                 uint32_t w = 0;
                 kvread32(tp, dmp + 0xb0, &w);
                 kvwrite32(tp, dmp + 0xb0, w | 0x00010000u);   /* dirty again */
-                uint32_t r1 = kx_call(ks + 0x8117dc49u, dmp, 1, ctx, 0, 0, 0, 0); /* hfs_sync */
+                uint32_t r1 = kx_call(ks + 0x8117dc49u, mp, 1, ctx, 0, 0, 0, 0); /* hfs_sync */
                 journal_log(tp, dmp, "post-sync");
                 uint32_t rv = kx_call(ks + 0x811801c5u, dmp, 1, 0, 0, 0, 0, 0); /* flushvolumeheader(WAIT) */
                 uint32_t r2 = kx_call(ks + 0x8118f7cdu, dmp, 1, 0, 0, 0, 0, 0); /* JOURNAL_META */

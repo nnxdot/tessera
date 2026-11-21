@@ -7367,3 +7367,24 @@ exploit lands (2/2 in the 20:53 capture, one run reached
 Also: /var/mobile/Media/tessera.log is root-owned and no longer writable by the
 payload, so every log line is mirrored to syslog ("TESS ...") and to
 tl2.log/tl3.log, and panic logs are read with idevicecrashreport.
+
+## 151. kexec works; the second panic was mp vs hfsmp
+
+Panic at 21:54 (slide 0x16c00000, text base 0x96c01000):
+
+    pc: 0x96cdb0d8  lr: 0x97d7dc81  r9: 0x97d7dc49  r10: 0x00000001
+    r0: 0x00000478  far: 0x0000047f
+
+r9 = kbase + 0x117CC49 = hfs_sync, r10 = 1 = MNT_WAIT, lr = hfs_sync+0x38
+(the hfs_lock_mount call).  r0 = 0x478 = hfsmp + 0x478 with hfsmp == 0.
+
+We passed hfsmount as hfs_sync's first argument, but hfs_sync takes the
+mount and does hfsmp = *(mp + 0x8B4).  Dereferencing hfsmount+0x8B4 gave 0,
+so it tried to lock 0x478.
+
+Fix: pass `mp` (rootmnt) to hfs_sync.  flushvolumeheader/hfs_flush keep taking
+hfsmp.
+
+This panic also proves the trap primitive itself works: the fake vtable slot
+reached the gadget, the member call dispatched, and hfs_sync was executing with
+the arguments we set.
