@@ -7333,3 +7333,37 @@ Changes for the next run:
 If this panics too, the panic is in HFS's flush path itself rather than
 vnode_iterate, and the direct-buffer route (buf_meta_bread/buf_bwrite on the
 volume-header block) becomes the next approach.
+
+## 150. The kexec panics were our address arithmetic (slide + offset instead of slide + static VA)
+
+Panic logs pulled with `idevicecrashreport` (they live in the CrashReporter
+container, not in Media):
+
+    panic(cpu 1): sleh_abort: prefetch abort in kernel mode:
+    fault_addr=0x118d0d44        (WebContent pid 195)
+    fault_addr=0x19ad0d44        (pid 190)
+    fault_addr=0x76d0d44         (pid 193)
+
+At 21:12 kbase was 0x91601000, so slide = 0x11600000 and
+0x11600000 + 0x2D0D45 = 0x118D0D45 — exactly the fault address (minus the
+Thumb bit).  We had written `slide + 0x2D0D45` into vtable[0xE1] and passed
+`slide + 0x117CC49` etc. as call addresses, i.e. we dropped the 0x80000000
+base of every static VA.  The trap therefore jumped to unmapped memory and the
+kernel prefetch-aborted on the first kexec call.
+
+Correct convention (same as kva_of): runtime = (kbase - 0x80001000) + static_VA.
+
+    gadget              0x802D1D45
+    vfs_context_current 0x8011307E | 1 = 0x8011307F
+    hfs_sync            0x8117DC48 | 1 = 0x8117DC49
+    hfs_flushvolumeheader 0x811801C4 | 1 = 0x811801C5
+    hfs_flush           0x8118F7CC | 1 = 0x8118F7CD
+
+The chain and sock_port are not at fault: with enough wall-clock time the
+exploit lands (2/2 in the 20:53 capture, one run reached
+`READING VIA FAKE PORT WORKED` / `Kernel base: 0x91601000`).  The apparent
+"chain flake" was partly the leak loop taking longer than the reload interval.
+
+Also: /var/mobile/Media/tessera.log is root-owned and no longer writable by the
+payload, so every log line is mirrored to syslog ("TESS ...") and to
+tl2.log/tl3.log, and panic logs are read with idevicecrashreport.
