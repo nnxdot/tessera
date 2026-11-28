@@ -7926,3 +7926,51 @@ Fix (outprod30): pipebuf_size = 0x10000 on both arches (spray = 0x4000 ports =
 0x10000 bytes), the setup buffer is malloc'ed instead of static BSS (image
 shrinks 0x24000 -> 0x1c000), and the pipe setup write/read returns plus the
 pipebuf size/cnt/in/out fields are logged.
+
+## 163. The spray's real blocker: 16383 rights per mach message
+
+Instrumented run (n=49) finally separated the failure from the free:
+
+    pipe setup size=0x10000 write=65536 read=65536 prime=4
+    pipe buffer: 0xd2306000
+    pipe size=0x10000 cnt=0x4 in=0x4 out=0x0
+    second pipe buffer: 0xc479f000
+    target port 0x480b  target addr 0xc48bfbc8
+    free_via_uaf ret=0
+    spray 0 p=0x0 rr=-1 got=0x0 want=0xc48bfbc8   (2000 iterations)
+    [-] failed to send message: (ipc/send) msg too large
+
+The pipe and the free were correct all along; fill_kalloc_with_port_pointer's
+mach_msg was rejected. xnu-3789.70.16 ipc_kmsg.c:
+
+    /* Sending more than 16383 rights in one message seems crazy */
+    if (total_ool_port_count >= (MACH_PORT_UREFS_MAX / 4))
+            return MACH_SEND_TOO_LARGE;
+
+MACH_PORT_UREFS_MAX is 65535, 65535/4 = 16383, so the count must be <= 16382.
+The armv7 spray asked for pipebuf_size/sizeof(uintptr_t) = 0x10000/4 = 0x4000
+= 16384: over by two. arm64 uses 0x2000 and never hits it.
+
+The kdata is `data = kalloc(ports_length)` with
+ports_length = count * sizeof(mach_port_t) = count * 4 on 32-bit. count=16382
+gives 65528 bytes; kalloc_max = 0x4000 and kalloc_max_prerounded = 0x2001, so
+this is kalloc_large -> kalloc_map -> kernel_memory_allocate, which computes
+map_size = vm_map_round_page(size) = 0x10000. That is exactly the freed pipe
+buffer's kalloc_map entry, so first-fit reuses it and the pipe read returns the
+first port pointer.
+
+choose_pipespace trap (GLM/Daybreak, source-verified): the loop returns the
+block strictly above target, so a 0x4000 write still allocates 0x10000. A real
+16 KB pipe would need a write in 0x2001..0x3FFF. The verified 0x10000 pipe is
+the right one; do not shrink it.
+
+Fix (outprod34): pipebuf_size stays 0x10000; the spray count is capped at
+16382 (spray_count_max), logging p/rr/got/want during the loop. The post-tfp0
+cleanup zeroes the whole first pipebuf and verifies it, because the receive
+path frees the OOL kdata a second time (ipc_kmsg_copyout_ool_ports_descriptor
+does kfree(dsc->address, ports_length)); without that, pipe_free double-frees
+the 16-page hole and panics exactly like report 162.
+
+Layout check (clang armv7 record layout): kport_t places ip_receiver at 0x44
+and ip_kobject at 0x48, the device-validated real-port offsets; ip_messages
+(kport_t +0x10..0x44) mirrors struct ipc_mqueue, and ktask_t's map is at 0x14.
