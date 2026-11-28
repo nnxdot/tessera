@@ -8428,3 +8428,30 @@ stdout/stderr, so an empty /var/root/procyon/logs is expected; and
 /Library/LaunchDaemons is not in the embedded launchd cache, so the stub
 launchctl means those daemons do not auto-load (Breakfast is an app, so
 unaffected).
+
+## 177. Breakfast icon: LSApplicationWorkspace registration via uicache
+
+iOS 10 has no /var/mobile/Library/Caches/com.apple.mobile.installation.plist
+on this device (stat ok=0), so the old "delete the plist + respring"
+method does nothing: purge matched 0 files. The registry is the
+LaunchServices database, and the only correct way to add a dpkg-installed
+bundle is LSApplicationWorkspace registration.
+
+uikittools 1.1.12 provides /usr/bin/uicache, which dlopens
+LSApplicationWorkspace and calls registerApplicationDictionary: for every
+/Applications bundle, then clears the icon caches and would killall
+SpringBoard/lsd/installd (those killall calls fail on stock, no effect).
+
+Sequence that worked:
+1. ICONFIX: delete /var/mobile/Library/SpringBoard/IconState.plist
+   (removed=1) and any matching cache files (removed=0 on this build).
+2. ICONREG: dpkg -i --force-depends uikittools (dep firmware (<< 8.3) is
+   wrong for 10.3.3; the alternative com.saurik.patcyh is not needed for
+   uicache), then /usr/bin/uicache with no args: r=0 exit=0, ~23 s, no
+   output.
+3. The icon appeared immediately, without a reboot - uicache's
+   registration plus the cleared icon state was enough.
+
+Caveat: uicache's own killall calls are no-ops here (no killall on stock),
+so it never restarts SpringBoard itself; the registration is what makes
+the icon show. A reboot is a safe fallback after any future dpkg install.

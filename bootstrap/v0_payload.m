@@ -91,7 +91,13 @@ extern char **environ;
 #define TESSERA_POSTCHECK 0
 #endif
 #ifndef TESSERA_ICONCHK
-#define TESSERA_ICONCHK 1
+#define TESSERA_ICONCHK 0
+#endif
+#ifndef TESSERA_ICONFIX
+#define TESSERA_ICONFIX 0
+#endif
+#ifndef TESSERA_ICONREG
+#define TESSERA_ICONREG 1
 #endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
@@ -1912,6 +1918,43 @@ static void tf_logtail(const char *tag, const char *path, long want)
     tf_mlog(m);
 }
 
+static int tf_purge_caches(const char *dir, const char *const *prefixes, int np)
+{
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    struct dirent *de;
+    int removed = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        for (int i = 0; i < np; i++) {
+            size_t pl = strlen(prefixes[i]);
+            if (strlen(de->d_name) < pl || memcmp(de->d_name, prefixes[i], pl) != 0) continue;
+            char fp[512];
+            snprintf(fp, sizeof fp, "%s/%s", dir, de->d_name);
+            struct stat stt;
+            if (lstat(fp, &stt) == 0) {
+                if (S_ISDIR(stt.st_mode)) {
+                    DIR *sd = opendir(fp);
+                    if (sd) {
+                        struct dirent *se;
+                        while ((se = readdir(sd)) != NULL) {
+                            if (se->d_name[0] == '.') continue;
+                            char sp[700];
+                            snprintf(sp, sizeof sp, "%s/%s", fp, se->d_name);
+                            if (unlink(sp) == 0) removed++;
+                        }
+                        closedir(sd);
+                    }
+                    if (rmdir(fp) == 0) removed++;
+                } else if (unlink(fp) == 0) removed++;
+            }
+            break;
+        }
+    }
+    closedir(d);
+    return removed;
+}
+
 static int tf_run(char *const argv[], const char *logpath, int *exitcode)
 {
     *exitcode = -1;
@@ -1974,6 +2017,86 @@ int tessera_run(unsigned char *data, unsigned len)
 #if TESSERA_NOMOUNT
     g_netlog_on = 1;
     tf_mlog("nomount: netlog on early (no mount call)");
+#endif
+#if TESSERA_ICONREG
+    g_netlog_on = 1;
+    {
+        char l[900];
+        {
+            DIR *d = opendir("/var/mobile/Library");
+            if (d) {
+                char buf[600]; buf[0] = 0; struct dirent *de; int n = 0;
+                while ((de = readdir(d)) != NULL) {
+                    if (de->d_name[0] == '.') continue;
+                    if (strstr(de->d_name, "Launch") || strstr(de->d_name, "Mobile") ||
+                        strstr(de->d_name, "Cache") || strstr(de->d_name, "SpringBoard")) {
+                        if (strlen(buf) + strlen(de->d_name) + 2 < sizeof buf) { strcat(buf, de->d_name); strcat(buf, " "); }
+                    }
+                    n++;
+                }
+                closedir(d);
+                snprintf(l, sizeof l, "reg: lib n=%d %.560s", n, buf);
+                tf_mlog(l);
+            } else tf_mlog("reg: /var/mobile/Library unreadable");
+        }
+        {
+            const char *lg = "/var/root/tessera_uicache.log";
+            unlink(lg);
+            int ec = -1, r;
+            char *a1[] = { "/usr/bin/dpkg", "-i", "--force-depends",
+                "/var/mobile/Media/debs/uikittools_1.1.12_iphoneos-arm.deb", NULL };
+            r = tf_run(a1, lg, &ec);
+            snprintf(l, sizeof l, "reg: dpkg uikittools r=%d exit=%d", r, ec);
+            tf_mlog(l);
+            struct stat stt;
+            snprintf(l, sizeof l, "reg: uicache present=%d mode=%o",
+                     stat("/usr/bin/uicache", &stt) == 0,
+                     stat("/usr/bin/uicache", &stt) == 0 ? (unsigned)(stt.st_mode & 07777) : 0u);
+            tf_mlog(l);
+            ec = -1;
+            char *a2[] = { "/usr/bin/uicache", NULL };
+            r = tf_run(a2, lg, &ec);
+            snprintf(l, sizeof l, "reg: uicache r=%d exit=%d", r, ec);
+            tf_mlog(l);
+            tf_logtail("reg", lg, 1400);
+        }
+        tf_mlog("reg: done; holding");
+    }
+    sleep(8);
+    while (1) sleep(1);
+#endif
+#if TESSERA_ICONFIX
+    g_netlog_on = 1;
+    {
+        char l[700];
+        const char *pref[] = {
+            "com.apple.LaunchServices", "com.apple.mobile.installation.plist",
+            "com.apple.springboard-imagecache", "SpringBoardIconCache",
+            "com.apple.IconsCache"
+        };
+        tf_mlog("fix: purge-only mode (lsd/SpringBoard restart happens at reboot)");
+        int r = tf_purge_caches("/var/mobile/Library/Caches", pref, 5);
+        snprintf(l, sizeof l, "fix: purge /var/mobile/Library/Caches removed=%d", r);
+        tf_mlog(l);
+        /* icon state cache lives in /var/mobile/Library/SpringBoard */
+        const char *pref2[] = { "IconState.plist", "IconState" };
+        r = tf_purge_caches("/var/mobile/Library/SpringBoard", pref2, 2);
+        snprintf(l, sizeof l, "fix: purge SpringBoard dir removed=%d", r);
+        tf_mlog(l);
+    }
+    sleep(2);
+    {
+        char l[400];
+        struct stat stt;
+        snprintf(l, sizeof l, "fix: caches now ls=%d iconcache=%d",
+                 stat("/var/mobile/Library/Caches/com.apple.LaunchServices", &stt) == 0 ||
+                 stat("/var/mobile/Library/Caches/com.apple.LaunchServices-1.csstore", &stt) == 0,
+                 stat("/var/mobile/Library/Caches/com.apple.springboard-imagecache-icons", &stt) == 0);
+        tf_mlog(l);
+        tf_mlog("fix: done; holding");
+    }
+    sleep(8);
+    while (1) sleep(1);
 #endif
 #if TESSERA_ICONCHK
     g_netlog_on = 1;
