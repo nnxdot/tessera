@@ -8404,3 +8404,27 @@ Standing constraints:
   but launchctl enable/load are no-ops;
 - no killall on stock, so no respring from load_daemons;
 - do not install the procyon deb (its postinst would re-run install).
+
+## 176. Breakfast installed but no home-screen icon: diagnostics
+
+The bundle is valid (armv7, MinimumOSVersion 5.0, icons present,
+LC_CODE_SIGNATURE with CSMAGIC_EMBEDDED_SIGNATURE), installed at
+/Applications/Breakfast.app. dpkg installed it before the acceptance
+reboot, yet the icon is absent. That is the known dpkg-install case:
+iOS keeps the application database in
+/var/mobile/Library/Caches/com.apple.mobile.installation.plist and the
+SpringBoard icon caches; a reboot alone may not rescan /Applications, so
+`uicache` (uikittools) is required.
+
+uikittools 1.1.12 ships /usr/bin/uicache, which rebuilds the DB and runs
+`killall -SIGSTOP SpringBoard`, `killall lsd`, `killall installd`,
+`killall -SIGCONT SpringBoard`. Stock has no killall, so a killall
+implementation is needed. Built /tmp/kt/killall.c (armv7, sysctl
+KERN_PROC_ALL, p_comm match, -SIG parsing) and pushed it with
+uikittools for the fix run.
+
+Also confirmed from both researchers: procyon's print_log writes only to
+stdout/stderr, so an empty /var/root/procyon/logs is expected; and
+/Library/LaunchDaemons is not in the embedded launchd cache, so the stub
+launchctl means those daemons do not auto-load (Breakfast is an app, so
+unaffected).

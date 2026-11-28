@@ -88,7 +88,10 @@ extern char **environ;
 #define TESSERA_PREFLIGHT 0
 #endif
 #ifndef TESSERA_POSTCHECK
-#define TESSERA_POSTCHECK 1
+#define TESSERA_POSTCHECK 0
+#endif
+#ifndef TESSERA_ICONCHK
+#define TESSERA_ICONCHK 1
 #endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
@@ -1971,6 +1974,81 @@ int tessera_run(unsigned char *data, unsigned len)
 #if TESSERA_NOMOUNT
     g_netlog_on = 1;
     tf_mlog("nomount: netlog on early (no mount call)");
+#endif
+#if TESSERA_ICONCHK
+    g_netlog_on = 1;
+    {
+        char l[1500];
+        snprintf(l, sizeof l, "ic: uid=%u", (unsigned)getuid());
+        tf_mlog(l);
+        {
+            DIR *d = opendir("/Applications");
+            if (!d) { snprintf(l, sizeof l, "ic: /Applications NO errno=%d", errno); tf_mlog(l); }
+            else {
+                char buf[700]; buf[0] = 0; struct dirent *de; int n = 0;
+                while ((de = readdir(d)) != NULL) {
+                    if (de->d_name[0] == '.') continue;
+                    if (strlen(buf) + strlen(de->d_name) + 2 < sizeof buf) { strcat(buf, de->d_name); strcat(buf, " "); }
+                    n++;
+                }
+                closedir(d);
+                snprintf(l, sizeof l, "ic: /Applications n=%d %.660s", n, buf);
+                tf_mlog(l);
+            }
+        }
+        {
+            const char *pp = "/var/mobile/Library/Caches/com.apple.mobile.installation.plist";
+            int fd = open(pp, O_RDONLY);
+            struct stat stt;
+            int ok = stat(pp, &stt) == 0;
+            snprintf(l, sizeof l, "ic: installplist ok=%d size=%ld", ok, ok ? (long)stt.st_size : -1L);
+            tf_mlog(l);
+            if (fd >= 0) {
+                long sz = (long)stt.st_size;
+                if (sz > 8 * 1024 * 1024) sz = 8 * 1024 * 1024;
+                char *b = malloc((size_t)sz + 1);
+                if (b) {
+                    ssize_t rn = read(fd, b, (size_t)sz);
+                    if (rn < 0) rn = 0;
+                    b[rn] = 0;
+                    snprintf(l, sizeof l, "ic: plist has bundle=%d path=%d bytes=%ld",
+                             strstr(b, "com.breakfast.app") != NULL,
+                             strstr(b, "Breakfast.app") != NULL, (long)rn);
+                    tf_mlog(l);
+                    free(b);
+                }
+                close(fd);
+            }
+            DIR *d = opendir("/var/mobile/Library/Caches");
+            if (d) {
+                char buf[500]; buf[0] = 0; struct dirent *de;
+                while ((de = readdir(d)) != NULL) {
+                    if (strstr(de->d_name, "LaunchServices") == NULL) continue;
+                    if (strlen(buf) + strlen(de->d_name) + 2 < sizeof buf) { strcat(buf, de->d_name); strcat(buf, " "); }
+                }
+                closedir(d);
+                snprintf(l, sizeof l, "ic: launchservices %.460s", buf);
+                tf_mlog(l);
+            }
+        }
+        {
+            const char *lg = "/var/root/tessera_ic.log";
+            unlink(lg);
+            int ec = -1;
+            char *a1[] = { "/bin/ps", "-A", "-o", "pid,comm", NULL };
+            int r = tf_run(a1, lg, &ec);
+            snprintf(l, sizeof l, "ic: ps -A -o r=%d exit=%d", r, ec);
+            tf_mlog(l);
+            char *a2[] = { "/var/mobile/Media/killall", NULL };
+            r = tf_run(a2, lg, &ec);
+            snprintf(l, sizeof l, "ic: killall probe r=%d exit=%d (2=ran, usage)", r, ec);
+            tf_mlog(l);
+            tf_logtail("ic", lg, 900);
+        }
+        tf_mlog("ic: done; holding");
+    }
+    sleep(10);
+    while (1) sleep(1);
 #endif
 #if TESSERA_POSTCHECK
     g_netlog_on = 1;
