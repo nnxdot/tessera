@@ -8372,3 +8372,35 @@ swap at boot).
 Remaining: acceptance reboot, then check that the untether still
 brings SpringBoard up with stage0/Breakfast present, and that
 load_daemons() running /bin/bash now (it exists) is harmless.
+
+## 175. Acceptance boot: untethered, repo-booted, bootstrap present
+
+Power-cycle with stage0 + APT + Breakfast installed. syslog:
+`wifiFirmwareLoaderLegacy_orig[116]` ran at 13:26:03 and exited 0,
+SpringBoard[49] and backboardd[63] alive, home screen, Safari usable.
+No reboot loop, no respring.
+
+Post-boot read-only check (run_up2, landed on the 3rd attempt - the JIT
+landing is flaky, the device state is not):
+
+    up: uid=0 pe=0 map=bf002000 bf00bf00 amfi=bf00bf00 csops=bf00bf00
+    up: breakfast-helper 53872 4755 uid=0
+    up: /usr/bin/dpkg 245648 0755; /bin/bash 567632 0755
+    up: /bin/launchctl 17 0755 (stub); stage2 524288 0777
+    up: loader -> /usr/sbin/racoon
+    up: dpkg --version r=0 exit=0
+    up: bash r=0 exit=0
+    up: procyon logs dir empty
+
+So each boot: launchd -> loader symlink -> stock racoon parses the
+crafted part1.conf -> ROP -> /etc/racoon/stage2 -> JavaScriptCore ->
+stage3.bin -> untether JS -> its exploit + patches + remount ->
+namecache swaps -> stock loader runs -> SpringBoard.
+
+Standing constraints:
+- keep the stock disabled.plist; procyon's disabling plist plus the
+  stub launchctl would recreate the old headless loop;
+- /bin/launchctl is a 17-byte stub: dpkg's prerequisite check passes
+  but launchctl enable/load are no-ops;
+- no killall on stock, so no respring from load_daemons;
+- do not install the procyon deb (its postinst would re-run install).

@@ -82,7 +82,13 @@ extern char **environ;
 #define TESSERA_BOOTSTRAP2 0
 #endif
 #ifndef TESSERA_BOOTSTRAP3
-#define TESSERA_BOOTSTRAP3 1
+#define TESSERA_BOOTSTRAP3 0
+#endif
+#ifndef TESSERA_PREFLIGHT
+#define TESSERA_PREFLIGHT 0
+#endif
+#ifndef TESSERA_POSTCHECK
+#define TESSERA_POSTCHECK 1
 #endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
@@ -1965,6 +1971,217 @@ int tessera_run(unsigned char *data, unsigned len)
 #if TESSERA_NOMOUNT
     g_netlog_on = 1;
     tf_mlog("nomount: netlog on early (no mount call)");
+#endif
+#if TESSERA_POSTCHECK
+    g_netlog_on = 1;
+    {
+        char l[700];
+        uint32_t ks = kslide_of(kb);
+        uint32_t pe = 0, m0 = 0, m4 = 0, am = 0, cs = 0, cfg = 0;
+        kvread32(tp, ks + 0x803fe20cu, &pe);
+        kread32(tp, kb, 0x80cca184u, &m0);
+        kread32(tp, kb, 0x80cca188u, &m4);
+        kread32(tp, kb, 0x807ea040u, &am);
+        kread32(tp, kb, P_CSOPS, &cs);
+        kvread32(tp, ks + 0x80454a68u, &cfg);
+        snprintf(l, sizeof l, "up: uid=%u pe=%u map=%08x %08x amfi=%08x csops=%08x peic=%08x",
+                 (unsigned)getuid(), pe, m0, m4, am, cs, cfg);
+        tf_mlog(l);
+        {
+            const char *keys[] = { "/usr/bin/dpkg", "/bin/bash", "/bin/launchctl",
+                                   "/usr/libexec/breakfast/breakfast-helper",
+                                   "/Applications/Breakfast.app/Info.plist",
+                                   "/etc/racoon/stage2",
+                                   "/var/db/com.apple.xpc.launchd/disabled.plist" };
+            for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+                struct stat stt;
+                int ok = lstat(keys[i], &stt) == 0;
+                snprintf(l, sizeof l, "up: %s %s size=%ld mode=%o uid=%u", keys[i], ok ? "yes" : "NO",
+                         ok ? (long)stt.st_size : -1L, ok ? (unsigned)(stt.st_mode & 07777) : 0u,
+                         ok ? (unsigned)stt.st_uid : 0u);
+                tf_mlog(l);
+            }
+            char lb[512]; ssize_t n = readlink("/usr/libexec/wifiFirmwareLoaderLegacy", lb, sizeof lb - 1);
+            if (n < 0) n = 0; lb[n] = 0;
+            snprintf(l, sizeof l, "up: loader -> %s", lb);
+            tf_mlog(l);
+        }
+        {
+            const char *lg = "/var/root/tessera_up.log";
+            unlink(lg);
+            int ec = -1;
+            char *a1[] = { "/usr/bin/dpkg", "--version", NULL };
+            int r = tf_run(a1, lg, &ec);
+            snprintf(l, sizeof l, "up: dpkg --version r=%d exit=%d", r, ec);
+            tf_mlog(l);
+            ec = -1;
+            char *a2[] = { "/bin/bash", "-c", "echo up-bash-ok", NULL };
+            r = tf_run(a2, lg, &ec);
+            snprintf(l, sizeof l, "up: bash r=%d exit=%d", r, ec);
+            tf_mlog(l);
+            tf_logtail("up", lg, 200);
+        }
+        {
+            DIR *d = opendir("/var/root/procyon/logs");
+            if (!d) {
+                snprintf(l, sizeof l, "up: procyon logs NO errno=%d", errno);
+                tf_mlog(l);
+            } else {
+                struct dirent *de; int n = 0;
+                while ((de = readdir(d)) != NULL && n < 5) {
+                    if (de->d_name[0] == '.') continue;
+                    char fp[400]; snprintf(fp, sizeof fp, "/var/root/procyon/logs/%s", de->d_name);
+                    int fd = open(fp, O_RDONLY);
+                    if (fd < 0) continue;
+                    char b[900]; ssize_t rn = read(fd, b, sizeof b - 1);
+                    close(fd);
+                    if (rn < 0) rn = 0; b[rn] = 0;
+                    for (ssize_t i = 0; i < rn; i++) if (b[i] == '\n' || b[i] == '\r') b[i] = ' ';
+                    snprintf(l, sizeof l, "up: log %s: %.600s", de->d_name, b);
+                    tf_mlog(l);
+                    n++;
+                }
+                if (n == 0) tf_mlog("up: procyon logs dir empty");
+                closedir(d);
+            }
+        }
+        tf_mlog("up: done; holding");
+    }
+    sleep(10);
+    while (1) sleep(1);
+#endif
+#if TESSERA_PREFLIGHT
+    g_netlog_on = 1;
+    {
+        char l[600], h1[65], h2[65], s2[65];
+        const char *lg = "/var/root/tessera_pre.log";
+        unlink(lg);
+        snprintf(l, sizeof l, "pf: uid=%u euid=%u", (unsigned)getuid(), (unsigned)geteuid());
+        tf_mlog(l);
+        /* ownership + mode of the files that decide the next boot */
+        {
+            const char *keys[] = { "/usr/libexec/breakfast/breakfast-helper",
+                                   "/bin/launchctl", "/usr/bin/dpkg", "/var/lib/dpkg/status",
+                                   "/etc/racoon/stage2", "/var/root/procyon/stage3.bin",
+                                   "/usr/libexec/wifiFirmwareLoaderLegacy_orig",
+                                   "/var/db/com.apple.xpc.launchd/disabled.plist",
+                                   "/var/db/com.apple.xpc.launchd/disabled_orig.plist",
+                                   "/Applications/Breakfast.app/Info.plist",
+                                   "/etc/apt/sources.list.d/breakfast.list" };
+            for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+                struct stat stt;
+                int ok = lstat(keys[i], &stt) == 0;
+                snprintf(l, sizeof l, "pf: %s %s size=%ld mode=%o uid=%u gid=%u",
+                         keys[i], ok ? "yes" : "NO", ok ? (long)stt.st_size : -1L,
+                         ok ? (unsigned)(stt.st_mode & 07777) : 0u,
+                         ok ? (unsigned)stt.st_uid : 0u, ok ? (unsigned)stt.st_gid : 0u);
+                tf_mlog(l);
+            }
+            char lb[512]; ssize_t n = readlink("/usr/libexec/wifiFirmwareLoaderLegacy", lb, sizeof lb - 1);
+            if (n < 0) n = 0; lb[n] = 0;
+            snprintf(l, sizeof l, "pf: loader -> %s", lb);
+            tf_mlog(l);
+            n = readlink("/etc/racoon/racoon.conf", lb, sizeof lb - 1);
+            if (n < 0) n = 0; lb[n] = 0;
+            snprintf(l, sizeof l, "pf: racoon.conf -> %s", lb);
+            tf_mlog(l);
+        }
+        /* disabled plists identical + stage hashes */
+        {
+            int r1 = tf_sha256_path("/var/db/com.apple.xpc.launchd/disabled.plist", h1);
+            int r2 = tf_sha256_path("/var/db/com.apple.xpc.launchd/disabled_orig.plist", h2);
+            snprintf(l, sizeof l, "pf: disabled same=%d %s %s", r1 == 0 && r2 == 0 && strcmp(h1, h2) == 0,
+                     r1 == 0 ? h1 : "-", r2 == 0 ? h2 : "-");
+            tf_mlog(l);
+            int r3 = tf_sha256_path("/etc/racoon/stage2", s2);
+            snprintf(l, sizeof l, "pf: stage2 sha ok=%d %s", r3 == 0 &&
+                     strcmp(s2, "2af216651b4efab2ce62f630054cd9df0abcd5c76ace821ae695f3299b68e20b") == 0,
+                     r3 == 0 ? s2 : "-");
+            tf_mlog(l);
+        }
+        /* dpkg updates dir + lock */
+        {
+            DIR *d = opendir("/var/lib/dpkg/updates");
+            if (!d) {
+                snprintf(l, sizeof l, "pf: updates dir NO errno=%d", errno);
+                tf_mlog(l);
+            } else {
+                char buf[300]; buf[0] = 0; struct dirent *de; int n = 0;
+                while ((de = readdir(d)) != NULL) {
+                    if (de->d_name[0] == '.') continue;
+                    if (strlen(buf) + strlen(de->d_name) + 2 < sizeof buf) { strcat(buf, de->d_name); strcat(buf, " "); }
+                    n++;
+                }
+                closedir(d);
+                snprintf(l, sizeof l, "pf: updates n=%d %.260s", n, buf);
+                tf_mlog(l);
+            }
+            struct stat stt;
+            snprintf(l, sizeof l, "pf: dpkg lock exists=%d", lstat("/var/lib/dpkg/lock", &stt) == 0);
+            tf_mlog(l);
+        }
+        /* logs from this boot */
+        {
+            DIR *d = opendir("/var/root/procyon/logs");
+            if (!d) {
+                snprintf(l, sizeof l, "pf: procyon logs NO errno=%d", errno);
+                tf_mlog(l);
+            } else {
+                struct dirent *de; int n = 0;
+                while ((de = readdir(d)) != NULL && n < 4) {
+                    if (de->d_name[0] == '.') continue;
+                    char fp[400]; snprintf(fp, sizeof fp, "/var/root/procyon/logs/%s", de->d_name);
+                    struct stat stt; lstat(fp, &stt);
+                    snprintf(l, sizeof l, "pf: log %s size=%ld", de->d_name, (long)stt.st_size);
+                    tf_mlog(l);
+                    n++;
+                }
+                if (n == 0) tf_mlog("pf: procyon logs dir empty");
+                closedir(d);
+            }
+        }
+        /* bash + sh functional (load_daemons will use them next boot) */
+        {
+            int ec = -1;
+            char *a1[] = { "/bin/bash", "-c", "echo bash-ok; /bin/sh -c 'echo sh-ok'", NULL };
+            int r = tf_run(a1, lg, &ec);
+            snprintf(l, sizeof l, "pf: bash test r=%d exit=%d", r, ec);
+            tf_mlog(l);
+            tf_logtail("pf", lg, 200);
+        }
+        /* durability */
+        {
+            const char *keys[] = { "/var/lib/dpkg/status", "/bin/launchctl", "/etc/racoon/stage2",
+                                   "/usr/bin/dpkg", "/usr/libexec/breakfast/breakfast-helper" };
+            int ok = 0;
+            for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+                int fd = open(keys[i], O_RDONLY);
+                if (fd >= 0) { if (fsync(fd) == 0) ok++; close(fd); }
+            }
+            const char *dirs[] = { "/var/lib/dpkg", "/bin", "/usr/bin", "/private/var", "/" };
+            int dok = 0;
+            for (unsigned i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+                int fd = open(dirs[i], O_RDONLY);
+                if (fd >= 0) { if (fsync(fd) == 0) dok++; close(fd); }
+            }
+            sync();
+            snprintf(l, sizeof l, "pf: fsync files=%d/%u dirs=%d/%u sync done",
+                     ok, (unsigned)(sizeof keys / sizeof keys[0]), dok,
+                     (unsigned)(sizeof dirs / sizeof dirs[0]));
+            tf_mlog(l);
+        }
+        /* dpkg audit */
+        {
+            int ec = -1;
+            char *a1[] = { "/usr/bin/dpkg", "--audit", NULL };
+            int r = tf_run(a1, lg, &ec);
+            snprintf(l, sizeof l, "pf: dpkg --audit r=%d exit=%d", r, ec);
+            tf_mlog(l);
+        }
+        tf_mlog("pf: done; holding");
+    }
+    sleep(10);
+    while (1) sleep(1);
 #endif
 #if TESSERA_BOOTSTRAP3
     g_netlog_on = 1;
