@@ -65,10 +65,10 @@ extern char **environ;
 #define TESSERA_UNTETHER 0
 #endif
 #ifndef TESSERA_SITE
-#define TESSERA_SITE 0
+#define TESSERA_SITE 1
 #endif
 #ifndef TESSERA_PROBE
-#define TESSERA_PROBE 1
+#define TESSERA_PROBE 0
 #endif
 #ifndef TESSERA_PATCHCHECK
 #define TESSERA_PATCHCHECK 0
@@ -3292,11 +3292,42 @@ int tessera_run(unsigned char *data, unsigned len)
            disabled.plist would disable SpringBoard/backboardd with no way
            to re-enable them (headless Apple logo).  Keep the STOCK list
            live for this boot; disabled_orig already holds a copy of it. */
-        if (access("/var/db/com.apple.xpc.launchd/disabled_orig.plist", F_OK) == 0) {
-            int cr = tf_copy_path("/var/db/com.apple.xpc.launchd/disabled_orig.plist",
-                                  "/var/db/com.apple.xpc.launchd/disabled.plist", 0644);
-            snprintf(lu, sizeof lu, "untether: stock disabled.plist restored rc=%d", cr);
-            tf_mlog(lu);
+        {
+            const char *so = "/var/db/com.apple.xpc.launchd/disabled_orig.plist";
+            const char *dd = "/var/db/com.apple.xpc.launchd/disabled.plist";
+            const char *tmp = "/var/db/com.apple.xpc.launchd/disabled.tmp";
+            struct stat a1, a2;
+            int ok1 = stat(so, &a1) == 0;
+            int ok2 = stat(dd, &a2) == 0;
+            /* The untether swaps these two names at boot, so a direct copy can
+               truncate the file onto itself (n=92: size 0).  Compare by inode
+               and size, write through a temp file, then rename over the name. */
+            int same = ok1 && ok2 && a1.st_ino == a2.st_ino && a1.st_size == a2.st_size;
+            int need = ok1 && a1.st_size > 0 && !same && (!ok2 || a2.st_size != a1.st_size);
+            if (need) {
+                int in = open(so, O_RDONLY);
+                int cr = -1;
+                if (in >= 0) {
+                    char b[8192];
+                    ssize_t n = read(in, b, sizeof b);
+                    close(in);
+                    if (n > 0) {
+                        int out = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0400);
+                        if (out >= 0) {
+                            ssize_t w = write(out, b, (size_t)n);
+                            fsync(out);
+                            close(out);
+                            if (w == n && rename(tmp, dd) == 0) cr = 0;
+                        }
+                    }
+                }
+                snprintf(lu, sizeof lu, "untether: stock disabled.plist restored rc=%d", cr);
+                tf_mlog(lu);
+            } else {
+                snprintf(lu, sizeof lu, "untether: disabled.plist left as-is (same=%d size=%ld)",
+                         same, ok2 ? (long)a2.st_size : -1L);
+                tf_mlog(lu);
+            }
         }
 
         /* 4. original disabled list at disabled_orig.plist */

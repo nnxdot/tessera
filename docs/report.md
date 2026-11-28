@@ -8556,3 +8556,40 @@ the guard. Beacon/status verified with curl (POST /beacon/t123 ->
 GET /status/t123 = "jb=1 test").
 
 Live phone run still to do.
+
+## 182. First full run from tessera.nnx.fyi (and two fixes it exposed)
+
+The site run worked end-to-end: the phone fetched run.html and
+v0rtex.dylib from the public host, the page packed stage0 + 7 debs +
+__procyon.tar into the blob, and the payload verified every SHA-256 and
+wrote them from the blob (no USB, no AFC):
+
+    stage source=blob name=__stage0.tar 11,510,784 sha256=ok
+    stage source=blob name=apt7-lib ... breakfast ... uikittools sha256=ok
+    nomount: hfs_flags ... mnt_flag ...
+    site: dpkg already installed; skipping stage0
+    site: dpkg A/B exit=0, uikittools exit=0, breakfast exit=0
+    site: uicache exit=0
+    untether: verify orig_loader=1 ... stage2path=1 sha2ok=1
+    untether: installed; holding 10s then rebooting
+
+After the reboot SpringBoard came up. Two problems surfaced:
+
+1. disabled.plist truncation. The "restore stock disabled list" step
+   copied disabled_orig.plist onto disabled.plist while the untether's
+   boot-time namecache swap made both names resolve to one vnode, so the
+   copy truncated the file to 0 bytes (n=92: stock_disabled_size=0).
+   Fixed in the payload: compare inode/size, write through disabled.tmp,
+   fsync, then rename over the name; on equal content it is skipped.
+
+2. Loader boot variance. On that boot the untether's run_binary(_orig)
+   got a sandbox denial (forbidden-sandbox-reinit, deny iokit-open
+   AppleBCMWLANUserClient) and exited 1, so no Wi-Fi device existed for
+   that session. A plain reboot fixed it: the same boot then shows the
+   canonical wifiFirmwareLoaderLegacy[136] run succeeding
+   (WiFiUserClientCompleteMapping return 0, exiting 0) and
+   "WiFiManager now available". So the untether's early _orig run is
+   racy, but launchd's own loader job still brings Wi-Fi up.
+
+Redeployed with the disabled-copy fix: v0rtex.dylib 113,448 B, sha256
+af89825d..., run.html and v0map.js matching.
