@@ -8455,3 +8455,11 @@ Sequence that worked:
 Caveat: uicache's own killall calls are no-ops here (no killall on stock),
 so it never restarts SpringBoard itself; the registration is what makes
 the icon show. A reboot is a safe fallback after any future dpkg install.
+
+## 178. Breakfast launches
+
+Breakfast 1.1.0 opens from the home screen as uid 501 with the
+root:wheel 4755 helper at /usr/libexec/breakfast/breakfast-helper and the
+real apt/dpkg installed. That closes the original goal: a working,
+persistent jailbreak with the user's bootstrap app, installed and driven
+entirely through the private web page.
