@@ -13,7 +13,32 @@ int g_untar_errors = 0;
 int g_untar_skip_var = 0;
 int g_untar_skip_danger = 0;
 int g_untar_only_danger = 0;
+int g_untar_skip_boot_links = 0;
+int g_untar_only_boot_links = 0;
 int g_untar_fsync_errors = 0;
+
+static int is_activation_plist(const char *path)
+{
+    static const char suffix[] = "var/db/com.apple.xpc.launchd/disabled.plist";
+    size_t n = strlen(path), s = sizeof suffix - 1;
+    return n >= s && strcmp(path + n - s, suffix) == 0;
+}
+
+static int has_suffix(const char *path, const char *suffix)
+{
+    size_t n = strlen(path), s = strlen(suffix);
+    return n >= s && strcmp(path + n - s, suffix) == 0;
+}
+
+/* These two links make Procyon run at the next boot.  They are extracted in
+   a separate pass only after every backing file has been fsync'd and the
+   journal has been committed. */
+static int is_boot_link(const char *path)
+{
+    return has_suffix(path, "usr/libexec/wifiFirmwareLoaderLegacy") ||
+           has_suffix(path, "etc/racoon/racoon.conf");
+}
+
 #ifdef USE_DLOPEN_ZLIB
 #include <dlfcn.h>
 typedef void *gzFile;
@@ -52,6 +77,22 @@ static int gzclose(gzFile fd) { return close(fd); }
 #include <zlib.h>
 static int zinit(void) { return 0; }
 #endif
+
+static void skip_member(gzFile gz, unsigned long long size)
+{
+    unsigned long long left = size;
+    while (left) {
+        unsigned char b[512];
+        unsigned c = left > sizeof b ? (unsigned)sizeof b : (unsigned)left;
+        gzread(gz, b, c);
+        left -= c;
+    }
+    unsigned long long pad = (512 - (size % 512)) % 512;
+    if (pad) {
+        unsigned char b[512];
+        gzread(gz, b, (unsigned)pad);
+    }
+}
 
 #define MAXPATH 4096
 
@@ -182,25 +223,24 @@ int extract_tgz(const char *archive, const char *dst)
             continue;
         }
 
-        if (g_untar_only_danger && !strstr(full, "disabled.plist")) {
-            unsigned long long skip = size;
-            while (skip) { unsigned char b[512]; unsigned c = skip > 512 ? 512 : (unsigned)skip; gzread(gz, b, c); skip -= c; }
-            unsigned long long pad = (512 - (size % 512)) % 512;
-            if (pad) { unsigned char b[512]; gzread(gz, b, (unsigned)pad); }
+        if (g_untar_only_danger && !is_activation_plist(full)) {
+            skip_member(gz, size);
             continue;
         }
-        if (g_untar_skip_danger && strstr(full, "disabled.plist") != 0) {
-            unsigned long long skip = size;
-            while (skip) { unsigned char b[512]; unsigned c = skip > 512 ? 512 : (unsigned)skip; gzread(gz, b, c); skip -= c; }
-            unsigned long long pad = (512 - (size % 512)) % 512;
-            if (pad) { unsigned char b[512]; gzread(gz, b, (unsigned)pad); }
+        if (g_untar_skip_danger && is_activation_plist(full)) {
+            skip_member(gz, size);
+            continue;
+        }
+        if (g_untar_only_boot_links && !is_boot_link(full)) {
+            skip_member(gz, size);
+            continue;
+        }
+        if (g_untar_skip_boot_links && is_boot_link(full)) {
+            skip_member(gz, size);
             continue;
         }
         if (g_untar_skip_var && strncmp(full, "./var", 5) == 0) {
-            unsigned long long skip = size;
-            while (skip) { unsigned char b[512]; unsigned c = skip > 512 ? 512 : (unsigned)skip; gzread(gz, b, c); skip -= c; }
-            unsigned long long pad = (512 - (size % 512)) % 512;
-            if (pad) { unsigned char b[512]; gzread(gz, b, (unsigned)pad); }
+            skip_member(gz, size);
             continue;
         }
         char path[MAXPATH];

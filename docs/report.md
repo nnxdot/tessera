@@ -7459,3 +7459,29 @@ flush_aborted), cur_tr and start/end afterwards are the real result.  A
 nonempty cur_tr matters (an empty reusable transaction has nothing to
 commit).  The clean-unmount bit is not required for replay; journal_open
 replays when the on-disk header has start != end.
+
+## 154. Page regression: scw[228] must stay poolStart
+
+The full-install page edit changed
+
+    scw[228]=poolStart>>>0;                  (worked: 19:47 reached the entry)
+to
+    scw[228]=((poolStart + 0x1000000 - 0x20000)>>>0);
+
+After that change every attempt reached BUILT/HOT and never entered the loader:
+no loader T/X/F syslog, no "phase entry: begin", no log write - the process just
+died.  Reverted to poolStart for ?n=26.  This is the trampoline destination; a
+16 MB displacement puts it outside the mapped JIT pool.
+
+Also noted: idevicesyslog only shows WebKit messages while a page actually runs,
+and it dies across reboots.  Since tf_mlog can only create files as root
+(/var/mobile/Media is root-owned, the mobile fallbacks cannot be created under
+the sandbox), a pre-root death leaves no record unless the capture is restarted
+after the reboot and kept alive during the attempt.
+
+State entering the next session:
+- payload builds; staged files exist and verify from /var/mobile/Media;
+- root gate is split into root-tfp0 / root-mount / root-credentials;
+- the last confirmed payload execution (20:45) aborted at the old combined
+  phase=root, so the new gate has not yet been exercised;
+- landing remains the limiting factor (~1 in 3).
