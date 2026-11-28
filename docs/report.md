@@ -8292,3 +8292,32 @@ Fix: during install, copy /var/root/procyon/stage2 to /etc/racoon/stage2
 (mode 0777), verify size 0x80000, sync. This is the file gen_stage2 would
 have created. With it present the ROP can continue to stage2/JSC and the
 untether can zero the MAC hooks and bring up SpringBoard.
+
+## 172. First successful boot: untether JS reached the success path
+
+Install (n=91, run_jb4): stage2 copy rc=0 size=0x80000, stock
+disabled.plist restored rc=0, verify all 1, sha2ok=1 stage3shaok=1,
+tools launchctl=0 killall=0, stock_disabled_size=331.
+
+After the reboot the phone reached SpringBoard (no loop, no self-reboot).
+syslog at boot: WiFi firmware loader ran as
+`wifiFirmwareLoaderLegacy_orig[115]` at +0:37, loaded centennial.trx,
+AirPort enabled, exited 0. That is exactly untether/src/main.js:224-226:
+
+    namecache_swap_vnode(disabled.plist, disabled_orig.plist);
+    namecache_swap_vnode(loader, loader_orig);
+    run_binary("/usr/libexec/wifiFirmwareLoaderLegacy_orig");
+
+`main()` only reaches those lines when jailbreak() (its own exploit +
+apply_patches + set_permissions + remount_rootfs) returned 0; on failure
+it calls reboot() and exits. No reboot loop, and the _orig loader ran,
+so the boot exploit chain (part1.conf ROP -> /etc/racoon/stage2 ->
+JavaScriptCore -> stage3.bin -> untether JS) completed.
+
+Daybreak's disabled.plist catch is why the UI is visible: launchctl and
+killall are absent on clean stock, so load_daemons() is a no-op, but the
+stock launchd job list kept SpringBoard/backboardd enabled.
+
+Next: read-only statecheck to confirm the kernel is patched from the
+untether (not our payload): proc_enforce at 0x803fe20c, mapForIO words,
+mount patch, AMFI sites, PEIC, and /var/root/procyon/logs/*.

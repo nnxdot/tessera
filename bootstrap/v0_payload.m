@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <sys/select.h>
+#include <dirent.h>
 #import "v0rtex.h"
 #import "offsets.h"
 
@@ -56,13 +57,16 @@ extern char **environ;
 #define TESSERA_JDIAG 0
 #endif
 #ifndef TESSERA_UNTETHER
-#define TESSERA_UNTETHER 1
+#define TESSERA_UNTETHER 0
 #endif
 #ifndef TESSERA_PATCHCHECK
 #define TESSERA_PATCHCHECK 0
 #endif
 #ifndef TESSERA_READCHECK
 #define TESSERA_READCHECK 0
+#endif
+#ifndef TESSERA_STATECHECK
+#define TESSERA_STATECHECK 1
 #endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
@@ -1896,6 +1900,50 @@ int tessera_run(unsigned char *data, unsigned len)
     g_netlog_on = 1;
     tf_mlog("nomount: netlog on early (no mount call)");
 #endif
+#if TESSERA_STATECHECK
+    g_netlog_on = 1;
+    {
+        char l[300], hx[65];
+        uint32_t ks = kslide_of(kb);
+        uint32_t pe = 0, m0 = 0, m4 = 0, mp = 0, am = 0, cfg = 0;
+        kvread32(tp, ks + 0x803fe20cu, &pe);
+        kread32(tp, kb, 0x80cca184u, &m0);
+        kread32(tp, kb, 0x80cca188u, &m4);
+        kread32(tp, kb, 0x801030e0u, &mp);
+        kread32(tp, kb, 0x807ea040u, &am);
+        kvread32(tp, ks + 0x80454a68u, &cfg);
+        snprintf(l, sizeof l, "statecheck: proc_enforce=%u mapForIO=%08x %08x mount=%08x amfi=%08x peic=%08x",
+                 pe, m0, m4, mp, am, cfg);
+        tf_mlog(l);
+        int hr = tf_sha256_path("/etc/racoon/stage2", hx);
+        snprintf(l, sizeof l, "statecheck: stage2 losha=%s", hr == 0 ? hx : "-");
+        tf_mlog(l);
+        DIR *d = opendir("/var/root/procyon/logs");
+        if (!d) {
+            snprintf(l, sizeof l, "statecheck: logs dir missing errno=%d", errno);
+            tf_mlog(l);
+        } else {
+            struct dirent *de; int n = 0;
+            while ((de = readdir(d)) && n < 6) {
+                if (de->d_name[0] == '.') continue;
+                char fp[400]; snprintf(fp, sizeof fp, "/var/root/procyon/logs/%s", de->d_name);
+                int fd = open(fp, O_RDONLY);
+                if (fd < 0) continue;
+                char b[1200]; ssize_t rn = read(fd, b, sizeof b - 1);
+                close(fd);
+                if (rn < 0) rn = 0; b[rn] = 0;
+                for (ssize_t i = 0; i < rn; i++) if (b[i] == '\n' || b[i] == '\r') b[i] = ' ';
+                snprintf(l, sizeof l, "statecheck: log %s: %.700s", de->d_name, b);
+                tf_mlog(l);
+                n++;
+            }
+            closedir(d);
+        }
+        tf_mlog("statecheck: done; holding 15s");
+    }
+    sleep(15);
+    while (1) sleep(1);
+#endif
 #if TESSERA_READCHECK
     g_netlog_on = 1;
     {
@@ -2209,6 +2257,18 @@ int tessera_run(unsigned char *data, unsigned len)
             tf_mlog(lu);
         } else tf_mlog("untether: /etc/racoon/stage2 already present");
 
+        /* Daybreak: on a clean bootstrap-less rootfs /bin/launchctl and
+           /usr/bin/killall may not exist, so procyon's replacement
+           disabled.plist would disable SpringBoard/backboardd with no way
+           to re-enable them (headless Apple logo).  Keep the STOCK list
+           live for this boot; disabled_orig already holds a copy of it. */
+        if (access("/var/db/com.apple.xpc.launchd/disabled_orig.plist", F_OK) == 0) {
+            int cr = tf_copy_path("/var/db/com.apple.xpc.launchd/disabled_orig.plist",
+                                  "/var/db/com.apple.xpc.launchd/disabled.plist", 0644);
+            snprintf(lu, sizeof lu, "untether: stock disabled.plist restored rc=%d", cr);
+            tf_mlog(lu);
+        }
+
         /* 4. original disabled list at disabled_orig.plist */
         if (access("/var/db/com.apple.xpc.launchd/disabled_orig.plist", F_OK) != 0) {
             const char *src =
@@ -2250,8 +2310,19 @@ int tessera_run(unsigned char *data, unsigned len)
         {
             struct stat s2;
             long sz = (stat("/etc/racoon/stage2", &s2) == 0) ? (long)s2.st_size : -1;
-            snprintf(lu, sizeof lu, "untether: stage2path=%d size=0x%lx (want 0x80000)",
-                     access("/etc/racoon/stage2", F_OK) == 0, sz);
+            char h2[65], h3[65];
+            int r2 = tf_sha256_path("/etc/racoon/stage2", h2);
+            int r3 = tf_sha256_path("/var/root/procyon/stage3.bin", h3);
+            snprintf(lu, sizeof lu,
+                     "untether: stage2path=%d size=0x%lx (want 0x80000) sha2ok=%d stage3shaok=%d",
+                     access("/etc/racoon/stage2", F_OK) == 0, sz,
+                     r2 == 0 && strcmp(h2, "2af216651b4efab2ce62f630054cd9df0abcd5c76ace821ae695f3299b68e20b") == 0,
+                     r3 == 0 && strcmp(h3, "62ffef0e699bfe15e52de9f3062ccd59d0c56b7f98a62f13e7224535b4bfdee4") == 0);
+            tf_mlog(lu);
+            snprintf(lu, sizeof lu, "untether: tools launchctl=%d killall=%d stock_disabled_size=%ld",
+                     access("/bin/launchctl", F_OK) == 0,
+                     access("/usr/bin/killall", F_OK) == 0,
+                     (stat("/var/db/com.apple.xpc.launchd/disabled.plist", &s2) == 0) ? (long)s2.st_size : -1);
             tf_mlog(lu);
         }
     }
