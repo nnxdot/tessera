@@ -8265,3 +8265,30 @@ This is the first proven journaled write to the rootfs on this device.
 Caveat: bit 0 of the PE config word is kPEICanHasAssertions (exceptional
 conditions panic instead of printf) for the session; it resets at reboot.
 The LwVM byte and mount flags also reset at reboot.
+
+## 171. Untether boot failure root cause: /etc/racoon/stage2 missing
+
+Decoding the tar's /var/root/procyon/stage1/part1.conf with stage1.c's
+encoding (mode_cfg dns4 = addr - lcconf_counter; timer fields = the 32-bit
+word writes) recovers:
+
+    stack_base = 0x38230000
+    DSC path   = /System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7s
+    stage2     = /etc/racoon/stage2
+    len        = 4,937,338 bytes (racoon grooming + ROP + slide range)
+
+procyon/src/stage2.c gen_stage2() writes /etc/racoon/stage2 and the ROP
+inside part1.conf opens that path, then rop_dlopen(JavaScriptCore) and
+open(/var/root/procyon/stage3.bin). main.c's uninstall removes
+/etc/racoon/stage2.
+
+Our __procyon.tar contains /var/root/procyon/stage2 (524288 = 0x80000)
+but NOT /etc/racoon/stage2. So the ROP's open fails, stage2 never loads,
+JavaScriptCore is never dlopen'd, the untether JS never runs, racoon exits
+and launchd respawns it every ~10 s. That is exactly the observed boot:
+loader loop, no procyon logs, no SpringBoard, no self-reboot.
+
+Fix: during install, copy /var/root/procyon/stage2 to /etc/racoon/stage2
+(mode 0777), verify size 0x80000, sync. This is the file gen_stage2 would
+have created. With it present the ROP can continue to stage2/JSC and the
+untether can zero the MAC hooks and bring up SpringBoard.

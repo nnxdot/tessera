@@ -55,6 +55,15 @@ extern char **environ;
 #ifndef TESSERA_JDIAG
 #define TESSERA_JDIAG 0
 #endif
+#ifndef TESSERA_UNTETHER
+#define TESSERA_UNTETHER 1
+#endif
+#ifndef TESSERA_PATCHCHECK
+#define TESSERA_PATCHCHECK 0
+#endif
+#ifndef TESSERA_READCHECK
+#define TESSERA_READCHECK 0
+#endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
 mach_port_t g_tfp0 = MACH_PORT_NULL;
@@ -1049,6 +1058,38 @@ static int tf_stage_payload(const char *dir, struct tf_stage *st)
     size_t off = 0;
     memset(st, 0, sizeof *st);
 
+#if TESSERA_UNTETHER
+    /* Untether install needs only the installed-state tar; the bootstrap
+       stage0 tar and the debs are not used by this path. */
+    {
+        const char *name = "__procyon.tar";
+        char media[640], line[300];
+        struct stat sb;
+        snprintf(media, sizeof media, "/var/mobile/Media/%s", name);
+        errno = 0;
+        if (lstat(media, &sb) != 0) {
+            snprintf(line, sizeof line, "stage untether: %s missing errno=%d", name, errno);
+            tf_mlog(line);
+            return -5;
+        }
+        const char *sha = sha_for(name, strlen(name));
+        off_t bytes = 0;
+        int ok = sha256_file_ok(media, sha, &bytes);
+        if (!ok) {
+            snprintf(line, sizeof line, "stage untether: %s %s", name,
+                     ok < 0 ? "read-failed" : "sha256-mismatch");
+            tf_mlog(line);
+            return ok < 0 ? ok : -4;
+        }
+        snprintf(st->procyon, sizeof st->procyon, "%s", media);
+        snprintf(line, sizeof line, "stage untether: %s bytes=%lld sha256=ok",
+                 name, (long long)bytes);
+        tf_mlog(line);
+        st->ndebs = 0;
+        return 0;
+    }
+#endif
+
     /* AFC exposes /var/mobile/Media.  Prefer each complete, verified file
        there and leave its path in tf_stage so extraction and dpkg consume it
        directly.  An existing but corrupt/unreadable file is a hard failure;
@@ -1708,6 +1749,43 @@ static void tf_chainprobe(uint32_t tp)
 }
 #endif
 
+static int tf_copy_path(const char *src, const char *dst, mode_t mode)
+{
+    int in = open(src, O_RDONLY);
+    if (in < 0) return -1;
+    int out = open(dst, O_CREAT | O_WRONLY | O_TRUNC, mode);
+    if (out < 0) { close(in); return -2; }
+    char b[32768]; ssize_t n; int rc = 0;
+    while ((n = read(in, b, sizeof b)) > 0) {
+        if (write(out, b, (size_t)n) != n) { rc = -3; break; }
+    }
+    if (n < 0) rc = -4;
+    fsync(out);
+    fchmod(out, mode);
+    close(out);
+    close(in);
+    return rc;
+}
+
+static int tf_sha256_path(const char *path, char out[65])
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    unsigned char b[65536];
+    ssize_t n;
+    while ((n = read(fd, b, sizeof b)) > 0)
+        CC_SHA256_Update(&ctx, b, (CC_LONG)n);
+    close(fd);
+    if (n < 0) return -2;
+    unsigned char d[32];
+    CC_SHA256_Final(d, &ctx);
+    for (int i = 0; i < 32; i++) sprintf(out + i * 2, "%02x", d[i]);
+    out[64] = 0;
+    return 0;
+}
+
 #if TESSERA_LWVMFIX
 static void tf_lwvm_fix(uint32_t tp)
 {
@@ -1817,6 +1895,72 @@ int tessera_run(unsigned char *data, unsigned len)
 #if TESSERA_NOMOUNT
     g_netlog_on = 1;
     tf_mlog("nomount: netlog on early (no mount call)");
+#endif
+#if TESSERA_READCHECK
+    g_netlog_on = 1;
+    {
+        char l[260];
+        /* hash the three files that decide tar compatibility + trigger */
+        const char *paths[] = {
+            "/usr/libexec/wifiFirmwareLoaderLegacy",
+            "/usr/sbin/racoon",
+            "/etc/racoon/racoon.conf",
+            "/var/root/procyon/backup/wifiFirmwareLoaderLegacy",
+        };
+        for (unsigned pi = 0; pi < sizeof paths / sizeof paths[0]; pi++) {
+            char hx[65];
+            int hr = tf_sha256_path(paths[pi], hx);
+            snprintf(l, sizeof l, "readcheck: sha %s rc=%d %s", paths[pi], hr, hr == 0 ? hx : "-");
+            tf_mlog(l);
+        }
+        /* launchd jobs that can launch the loader / racoon */
+        const char *plists[] = {
+            "/System/Library/LaunchDaemons/com.apple.wifiFirmwareLoaderLegacy.plist",
+            "/System/Library/LaunchDaemons/com.apple.racoon.plist",
+            "/System/Library/LaunchDaemons/com.apple.IPSec.plist",
+            "/System/Library/LaunchDaemons/com.apple.ipsec.plist",
+        };
+        for (unsigned pi = 0; pi < sizeof plists / sizeof plists[0]; pi++) {
+            int fd = open(plists[pi], O_RDONLY);
+            if (fd < 0) {
+                snprintf(l, sizeof l, "readcheck: plist %s missing errno=%d", plists[pi], errno);
+                tf_mlog(l);
+                continue;
+            }
+            char b[1600]; ssize_t n = read(fd, b, sizeof b - 1);
+            close(fd);
+            if (n < 0) n = 0;
+            b[n] = 0;
+            for (ssize_t i = 0; i < n; i++)
+                if (b[i] == '\n' || b[i] == '\r' || b[i] == '\t') b[i] = ' ';
+            snprintf(l, sizeof l, "readcheck: plist %s: %.900s", plists[pi], b);
+            tf_mlog(l);
+        }
+        tf_mlog("readcheck: done; holding 15s");
+    }
+    sleep(15);
+    while (1) sleep(1);
+#endif
+#if TESSERA_PATCHCHECK
+    g_netlog_on = 1;
+    {
+        char l[240];
+        uint32_t ksp = kslide_of(kb);
+        uint32_t m0 = 0, m4 = 0, mp = 0, pe = 0, am = 0, sb = 0;
+        kread32(tp, kb, 0x80cca184u, &m0);
+        kread32(tp, kb, 0x80cca188u, &m4);
+        kread32(tp, kb, 0x801030e0u, &mp);
+        kread32(tp, kb, 0x807ea040u, &am);
+        kread32(tp, kb, 0x80391428u, &sb);
+        kvread32(tp, ksp + 0x80454a68u, &pe);
+        snprintf(l, sizeof l,
+                 "patchcheck: mapForIO=%08x %08x mount@e0=%08x peic=%08x amfi=%08x ichd=%08x",
+                 m0, m4, mp, pe, am, sb);
+        tf_mlog(l);
+    }
+    tf_mlog("patchcheck: done; holding 12s");
+    sleep(12);
+    while (1) sleep(1);
 #endif
 #if TESSERA_LWVMFIX
     tf_mlog("lwvmfix: begin (pre-mount, netlog off)");
@@ -1946,6 +2090,177 @@ int tessera_run(unsigned char *data, unsigned len)
     if ((sig & 0xffffu) != 0x482bu || J < 0x80000000u)
         return tf_fail(-7, "hfs-validate");
     tf_mark("mount", "post");
+
+#if TESSERA_UNTETHER
+    /* Rootfs writes work.  Replicate procyon's install() properly:
+       the untether boot code requires the ORIGINAL loader at
+       /usr/libexec/wifiFirmwareLoaderLegacy_orig (it swaps the namecache
+       and runs it), and the original launchd disabled list at
+       /var/db/com.apple.xpc.launchd/disabled_orig.plist.  The raw tar only
+       has the symlinks and replacements, so create the _orig files from the
+       tar's own stock backup copies first. */
+    tf_mark("untether", "pre");
+    {
+        char lu[240];
+        int ue0 = g_untar_errors, uf0 = g_untar_fsync_errors;
+        /* BEFORE extraction: preserve the current stock loader and stock
+           launchd disabled list as the _orig files the untether's boot code
+           swaps to and runs.  On a clean restore these paths are stock. */
+        {
+            struct stat sb;
+            int in = -1, out = -1;
+            if (lstat("/usr/libexec/wifiFirmwareLoaderLegacy", &sb) == 0 &&
+                S_ISREG(sb.st_mode) &&
+                access("/usr/libexec/wifiFirmwareLoaderLegacy_orig", F_OK) != 0 &&
+                (in = open("/usr/libexec/wifiFirmwareLoaderLegacy", O_RDONLY)) >= 0 &&
+                (out = open("/usr/libexec/wifiFirmwareLoaderLegacy_orig",
+                            O_CREAT | O_WRONLY | O_TRUNC, 0755)) >= 0) {
+                char b[16384]; ssize_t n; int bad = 0;
+                while ((n = read(in, b, sizeof b)) > 0)
+                    if (write(out, b, (size_t)n) != n) { bad = 1; break; }
+                fsync(out);
+                fchmod(out, sb.st_mode & 07777);
+                fchown(out, 0, 0);
+                close(out); close(in);
+                snprintf(lu, sizeof lu, "untether: pre _orig loader bad=%d mode=%o", bad, sb.st_mode & 07777);
+                tf_mlog(lu);
+            } else {
+                if (in >= 0) close(in);
+                if (out >= 0) close(out);
+                tf_mlog("untether: pre _orig loader skipped (not regular or already present)");
+            }
+            if (access("/var/db/com.apple.xpc.launchd/disabled_orig.plist", F_OK) != 0 &&
+                (in = open("/var/db/com.apple.xpc.launchd/disabled.plist", O_RDONLY)) >= 0 &&
+                (out = open("/var/db/com.apple.xpc.launchd/disabled_orig.plist",
+                            O_CREAT | O_WRONLY | O_TRUNC, 0400)) >= 0) {
+                char b[4096]; ssize_t n; int bad = 0;
+                while ((n = read(in, b, sizeof b)) > 0)
+                    if (write(out, b, (size_t)n) != n) { bad = 1; break; }
+                fsync(out);
+                fchmod(out, 0400);
+                fchown(out, 0, 0);
+                close(out); close(in);
+                snprintf(lu, sizeof lu, "untether: pre disabled_orig bad=%d", bad);
+                tf_mlog(lu);
+            } else {
+                if (in >= 0) close(in);
+                if (out >= 0) close(out);
+            }
+        }
+
+        g_untar_skip_danger = 0;
+        g_untar_skip_boot_links = 0;
+        r = extract_tgz(st.procyon, "/");
+        snprintf(lu, sizeof lu, "untether: extract rc=%d errs=%d fsync=%d",
+                 r, g_untar_errors - ue0, g_untar_fsync_errors - uf0);
+        tf_mlog(lu);
+
+        /* 1. original loader at _orig */
+        if (access("/usr/libexec/wifiFirmwareLoaderLegacy_orig", F_OK) != 0) {
+            const char *src =
+                access("/var/root/procyon/backup/wifiFirmwareLoaderLegacy", F_OK) == 0
+                    ? "/var/root/procyon/backup/wifiFirmwareLoaderLegacy"
+                    : "/usr/libexec/wifiFirmwareLoaderLegacy";
+            int in = open(src, O_RDONLY);
+            int out = (in >= 0)
+                ? open("/usr/libexec/wifiFirmwareLoaderLegacy_orig",
+                       O_CREAT | O_WRONLY | O_TRUNC, 0755) : -1;
+            if (in >= 0 && out >= 0) {
+                char b[16384]; ssize_t n; int bad = 0;
+                while ((n = read(in, b, sizeof b)) > 0)
+                    if (write(out, b, (size_t)n) != n) { bad = 1; break; }
+                fsync(out);
+                if (out >= 0) close(out);
+                if (in >= 0) close(in);
+                snprintf(lu, sizeof lu, "untether: _orig loader from %s bad=%d", src, bad);
+            } else {
+                if (in >= 0) close(in);
+                if (out >= 0) close(out);
+                snprintf(lu, sizeof lu, "untether: _orig loader open failed errno=%d", errno);
+            }
+            tf_mlog(lu);
+        }
+
+        /* 2. loader path must be the racoon symlink */
+        if (!tf_link_is("/usr/libexec/wifiFirmwareLoaderLegacy", "/usr/sbin/racoon")) {
+            unlink("/usr/libexec/wifiFirmwareLoaderLegacy");
+            int lr = symlink("/usr/sbin/racoon", "/usr/libexec/wifiFirmwareLoaderLegacy");
+            snprintf(lu, sizeof lu, "untether: loader symlink rc=%d errno=%d", lr, errno);
+            tf_mlog(lu);
+        } else tf_mlog("untether: loader symlink already correct");
+
+        /* 3. racoon.conf must point at the stage1 part */
+        if (!tf_link_is("/etc/racoon/racoon.conf", "/var/root/procyon/stage1/part1.conf")) {
+            unlink("/etc/racoon/racoon.conf");
+            int lr = symlink("/var/root/procyon/stage1/part1.conf", "/etc/racoon/racoon.conf");
+            snprintf(lu, sizeof lu, "untether: racoon.conf symlink rc=%d errno=%d", lr, errno);
+            tf_mlog(lu);
+        } else tf_mlog("untether: racoon.conf symlink already correct");
+
+        /* gen_stage2 writes /etc/racoon/stage2 and the stage1 ROP opens it;
+           the tar carries the same 0x80000 blob at /var/root/procyon/stage2.
+           Without this the ROP's open fails and racoon just respawns. */
+        if (access("/etc/racoon/stage2", F_OK) != 0) {
+            int cr = tf_copy_path("/var/root/procyon/stage2",
+                                  "/etc/racoon/stage2", 0777);
+            struct stat s2;
+            long sz = (stat("/etc/racoon/stage2", &s2) == 0) ? (long)s2.st_size : -1;
+            snprintf(lu, sizeof lu, "untether: stage2 copy rc=%d size=0x%lx", cr, sz);
+            tf_mlog(lu);
+        } else tf_mlog("untether: /etc/racoon/stage2 already present");
+
+        /* 4. original disabled list at disabled_orig.plist */
+        if (access("/var/db/com.apple.xpc.launchd/disabled_orig.plist", F_OK) != 0) {
+            const char *src =
+                access("/var/root/procyon/backup/disabled.plist", F_OK) == 0
+                    ? "/var/root/procyon/backup/disabled.plist"
+                    : "/var/db/com.apple.xpc.launchd/disabled.plist";
+            int in = open(src, O_RDONLY);
+            int out = (in >= 0)
+                ? open("/var/db/com.apple.xpc.launchd/disabled_orig.plist",
+                       O_CREAT | O_WRONLY | O_TRUNC, 0400) : -1;
+            if (in >= 0 && out >= 0) {
+                char b[4096]; ssize_t n; int bad = 0;
+                while ((n = read(in, b, sizeof b)) > 0)
+                    if (write(out, b, (size_t)n) != n) { bad = 1; break; }
+                fsync(out);
+                if (out >= 0) close(out);
+                if (in >= 0) close(in);
+                chmod("/var/db/com.apple.xpc.launchd/disabled_orig.plist", 0400);
+                snprintf(lu, sizeof lu, "untether: disabled_orig from %s bad=%d", src, bad);
+            } else {
+                if (in >= 0) close(in);
+                if (out >= 0) close(out);
+                snprintf(lu, sizeof lu, "untether: disabled_orig open failed errno=%d", errno);
+            }
+            tf_mlog(lu);
+        }
+
+        sync();
+        snprintf(lu, sizeof lu,
+                 "untether: verify orig_loader=%d orig_disabled=%d loader_link=%d conf_link=%d stage1=%d stage2=%d stage3=%d",
+                 access("/usr/libexec/wifiFirmwareLoaderLegacy_orig", F_OK) == 0,
+                 access("/var/db/com.apple.xpc.launchd/disabled_orig.plist", F_OK) == 0,
+                 tf_link_is("/usr/libexec/wifiFirmwareLoaderLegacy", "/usr/sbin/racoon"),
+                 tf_link_is("/etc/racoon/racoon.conf", "/var/root/procyon/stage1/part1.conf"),
+                 access("/var/root/procyon/stage1/part1.conf", F_OK) == 0,
+                 access("/var/root/procyon/stage2", F_OK) == 0,
+                 access("/var/root/procyon/stage3.bin", F_OK) == 0);
+        tf_mlog(lu);
+        {
+            struct stat s2;
+            long sz = (stat("/etc/racoon/stage2", &s2) == 0) ? (long)s2.st_size : -1;
+            snprintf(lu, sizeof lu, "untether: stage2path=%d size=0x%lx (want 0x80000)",
+                     access("/etc/racoon/stage2", F_OK) == 0, sz);
+            tf_mlog(lu);
+        }
+    }
+    tf_mark("untether", "post");
+    tf_mlog("untether: installed; holding 10s then rebooting");
+    sleep(10);
+    reboot(0);
+    while (1) sleep(1);
+#endif
 
     /* The mount succeeded with the write lock still set (its writes were
        refused quickly).  Enable the UDP log channel only now: socket traffic
