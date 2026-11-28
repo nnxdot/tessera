@@ -88,7 +88,9 @@ if mode == "loader":
         16: "V0MAP.textend",
         17: "V0MAP.datasize",
         18: "0x1802",
-        19: "((poolStart + 0x1000000 - 0x20000)>>>0)",
+        # Trampoline destination: plain poolStart.  A 16 MB displacement puts
+        # it outside the mapped JIT pool and the loader never runs (report 154).
+        19: "(poolStart>>>0)",
     }
 else:
     # ad-hoc blobs patch their own syslog literal (sentinel 1)

@@ -7485,3 +7485,147 @@ State entering the next session:
 - the last confirmed payload execution (20:45) aborted at the old combined
   phase=root, so the new gate has not yet been exercised;
 - landing remains the limiting factor (~1 in 3).
+
+## 155. The journal failure is end_transaction's blockmap; page generator
+##      still had the 154 regression; stack-args shim + pre-canary probes
+
+### The page generator would have wasted the next landing
+
+`mkpage.py` still emitted `scw[228]=((poolStart + 0x1000000 - 0x20000)>>>0)`
+(report 154's regression): the revert was made only in the served page, so
+every rebuild of the documented command reproduced it.  Fixed to
+`poolStart>>>0`; the served `run_go.html` is rebuilt and re-stamped
+(`v0map.js?v=` / `v0rtex.dylib?v=` now carry the new dylib mtime).
+
+### Why the first journal write fails (kernelcache disassembly, offline)
+
+The three kernel strings behind the bad-journal path, found by disassembling
+the journal subsystem (`journal_flush` 0x81167368, its helper cluster, and
+the function that sets `flush_aborted` + `JOURNAL_INVALID` at
+`J+0x40`/`J+0x38|=0x20000` — exactly the state measured in 152):
+
+    jnl: %s: end_tr: vnop_blktooff failed
+    jnl: %s: end_tr: can't blockmap the buffer
+    jnl: %s: end_tr: blk not physically contiguous on disk
+
+So `end_transaction` dies while mapping a transaction buffer through the
+journal file's own VNOPs (blktooff → blockmap → contiguity) before anything
+reaches the device.  Every persistence path routes through this: hfs_sync's
+transactions, `journal_flush`, and `hfs_flushvolumeheader` (which first calls
+`hfs_start_transaction`, hence its EINVAL once the journal is INVALID, and
+then reads the VH block through the buffer cache, not through a private
+device write).  Consequence: no flag poke in the mount can fix persistence
+while the journal file's blockmap fails; either that blockmap is made to
+work or the journal route is structurally dead.
+
+Also decoded, `hfs_flush(hfsmp, options)` at 0x8118F7CC: options 0..5 (else
+EINVAL), does lock_global → journal_flush(jnl, opts) → unlock_global, and for
+option 5 additionally flushes the device's dirty buffers
+(`buf_flushdirtyblks` on `hfs_devvp` at `hfsmp+0x34`) — the
+unmount-equivalent durability step, stronger than anything the current
+tf_commit did after the journal flush.
+
+### Changes (all built and deployed to bootstrap/run)
+
+1. mkpage.py scw[228] (above).
+2. `tf_ensure_writer` is advisory: a failed device-open probe or a failed
+   fallback open now logs and continues instead of aborting (its offsets were
+   never exercised; aborting on them would waste a landing at writer-open).
+   The canary remains the only gate for heavy work.
+3. Stack-args kernel-call shim (`shim_init`/`shim_call`): a 56-byte Thumb
+   stub written into a `kmem_alloc` page that assembles a full AAPCS call
+   (r0-r3 + 4 stack words + fn) from a table, because the IOSurface trap
+   passes r0-r6 only and `buf_meta_bread(vp, blkno64, size, ctx, bpp)` needs
+   two stack words (ABI confirmed from its own disassembly:
+   `_buf_meta_bread` 0x800ed65e, ctx@sp+0, bpp@sp+4).  Self-tested against
+   the trap-called `vfs_context_current` (0x8011307e); failure only skips the
+   probes.  If kernel heap turns out to be XN on this SoC, the prefetch
+   abort panics before any transaction - a tolerable reboot.
+4. Pre-canary probe (`tf_probe_journal`/`tf_probe_block`): reads the journal
+   header block (blk 0, 1024) through `jnl->vnode` (J+0x18 or J+0x28,
+   whichever has `v_mount(+0x84) == mp`) with `_buf_meta_bread`, logs the
+   returned bytes (magic 0x4a4e4c78, start/end), releases the buffer with
+   `_buf_bdwrite` (0x800ed8f8, delayed-write release - content-identical, so
+   the eventual flush is a no-op write).  This is end_transaction's exact
+   operation, run read-only: if it fails, the journal route is dead and the
+   errno says at which layer; if it succeeds and the canary still fails, the
+   post-state localizes the failure to the write/transaction logic.
+5. `tf_commit` now runs `hfs_flush(hfsmp, 5)` after a successful journal
+   flush and requires it to be 0 for the flush_header phases (canary,
+   activation); the `commit` line carries `full=`.
+
+Expected log for a landing that gets past the canary:
+
+    shim: page=0x... self-test trap=0x... shim=0x...
+    probe pre-canary: jnl=0x... jvnode=0x...
+    probe pre-canary: vp=0x... blk=0 size=1024 bread=0 bp=0x...
+    probe pre-canary: dataptr=0x... w0=0x4a4e4c78 w2=... w3=...
+    probe pre-canary: bdwrite=0 (release, unchanged content)
+    canary write: rc=0 errno=0
+    journal canary pre: ... healthy=1
+    commit canary: lock=... flush=0 vh=0 flush2=0 unlock=... full=0 ...
+    journal canary post: ... healthy=1
+    phase canary: committed healthy
+
+and the failure signatures to watch for:
+
+    probe pre-canary: ... bread=<errno> bp=0x0     -> journal file's blockmap
+                       is broken; the journal route cannot work as-is
+    commit canary: ... flush=22 ... abort=1        -> the failure is in the
+                       journal's transaction logic, not the blockmap
+
+State entering the next session:
+- page generator, payload, and served assets all rebuilt together; the
+  documented build command now reproduces the good page;
+- the split root gates plus the new shim/probes/commit-full gate are still
+  unexercised on device;
+- if the probe shows the journal vnode blockmap failing, the next lever is
+  fixing jnl->vnode state (or restarting the journal) rather than any mount
+  flag work; if it shows bread=0 with a valid header, the canary should
+  commit and the install proceeds to dpkg.
+
+## 156. Merged final plan (GLM + hy4 + Qwen)
+
+Three independent analyses agree the loader dies in the pool-destination path and
+disagree on the fix.  Consensus and decisions:
+
+1. LANDING / LOADER (all three)
+   - The 16 MB JIT pool is reserved, not committed (hy4); the old 0x24000 image
+     just fit the tail window at poolStart+0xFC0000, the new 0x2C000 one ends
+     flush with the pool edge.  GLM: the copy can also overwrite the running
+     loader at gCode.  Qwen: no guard for the pool end.
+   - Decision: give the image a private committed mapping first - mmap(NULL,
+     len, PROT_READ|WRITE, MAP_PRIVATE|MAP_ANON = 0x1002), then segment
+     mprotects (hy4's proven-analysis path, no MAP_JIT).  Keep the pool loop as
+     a fallback, but add: (a) skip any candidate whose window contains gCode
+     (GLM), (b) reject candidates whose end exceeds poolStart+0xFF0000 (Qwen),
+     (c) loader stage logs N/C/K/E plus P(dst) before the copy.
+   - Page: sentinel 18 0x1802 -> 0x1002 (and scw[227] likewise); scw[228]
+     stays poolStart.
+   - Shrink the dylib back to <= 0x24000 (147456) by stripping superseded
+     entries (v0_cb/run_v0rtex_payload, tessera_sockport, spmount, spcreds,
+     sphfs, socktest, map_test, remount_test, dump, syncdump, probe_path;
+     genjs already tolerates missing symbols).
+
+2. PERSISTENCE (GLM; hy4/Qwen defer to the measured probe)
+   - The journal is structurally dead: end_transaction fails blockmapping
+     through the journal file VNOPs before any I/O.
+   - Decision: detach the journal for this boot - hfsmp+0x3BC = 0, clear
+     MNT_JOURNALED (0x00800000) in mnt_flag - then commit unjournaled:
+     hfs_flushvolumeheader(hfsmp,1) and hfs_flush(hfsmp,5).  Source confirms
+     every journal call in the VH path is `if (hfsmp->jnl)` with a
+     VNOP_BWRITE else-branch, and hfs_start_transaction has a no-journal
+     branch.  Downstream install unchanged.
+
+3. SEQUENCING / TELEMETRY (Qwen)
+   - Canary BEFORE the shim/probes; probes only on canary failure (the shim
+     may panic on XN kernel heap and must not burn a landing first).
+   - One marker file per phase under /var/mobile/Media/tessera-state/,
+     mode 0666, fsync, written before and after each risky step; the data
+     volume's journal is healthy, so these survive reboot and name the death
+     phase on the next AFC read.
+   - Rescue job installed before the boot links are armed; activation plist
+     last; abort with reboot(0) (clean data-volume unmount), RB_NOSYNC only on
+     the fully verified success path.
+   - Asset audit before any landing: size <= 147456, slen == 960, run <
+     textend, stamps == dylib mtime, staged-file hashes.

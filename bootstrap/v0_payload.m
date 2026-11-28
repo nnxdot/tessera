@@ -1051,6 +1051,167 @@ static void kx_term(void)
        memory-object mappings and mach_vm_deallocate on them asserts in VM */
 }
 
+/* ---- general kernel calls with stack arguments --------------------------
+   The IOSurface trap dispatches r0-r6 only, so any primitive whose ABI puts
+   arguments on the stack (5+ args, or a 64-bit arg before the 4th) is out of
+   reach - which is exactly the case for buf_meta_bread(vp, blkno64, size,
+   ctx, bpp).  A 60-byte Thumb stub in kernel memory closes the gap: it takes
+   a table pointer in r0 (the trap's object) and assembles a full AAPCS call
+   from 9 words: r0-r3, 4 stack words, fn.  Same risk class as the existing
+   kexec work (a prefetch abort would panic-reboot before any transaction),
+   and it is self-tested against the trap-called vfs_context_current before
+   it is trusted. */
+static uint32_t g_shim, g_shim_table, g_shim_out;
+static int g_shim_ok;
+
+/* Static addresses, all verified in the 10.3.3 iPhone5 kernelcache:
+   _buf_meta_bread (vp, blkno64, size, ctx, bpp*) - ctx/bpp on the stack,
+   _buf_dataptr, _buf_bdwrite (delayed-write release of a clean buffer:
+   content-identical, so the eventual flush is a no-op write). */
+#define TF_BUF_META_BREAD 0x800ed65eu
+#define TF_BUF_DATAPTR    0x800e9db2u
+#define TF_BUF_BDWRITE    0x800ed8f8u
+#define TF_VFS_CTX_CUR    0x8011307eu
+
+static int shim_init(mach_port_t tp, uint32_t kb)
+{
+    static const uint16_t code[] = {
+        0xB510,                 /* push {r4, lr}                       */
+        0x1C04,                 /* movs r4, r0        ; table          */
+        0x6820,                 /* ldr  r0, [r4, #0]                   */
+        0x6861,                 /* ldr  r1, [r4, #4]                   */
+        0x68A2,                 /* ldr  r2, [r4, #8]                   */
+        0x68E3,                 /* ldr  r3, [r4, #12]                  */
+        0xB084,                 /* sub  sp, sp, #16                    */
+        0xF8D4, 0xC010,         /* ldr.w ip, [r4, #16]                 */
+        0xF8CD, 0xC000,         /* str.w ip, [sp, #0]                  */
+        0xF8D4, 0xC014,         /* ldr.w ip, [r4, #20]                 */
+        0xF8CD, 0xC004,         /* str.w ip, [sp, #4]                  */
+        0xF8D4, 0xC018,         /* ldr.w ip, [r4, #24]                 */
+        0xF8CD, 0xC008,         /* str.w ip, [sp, #8]                  */
+        0xF8D4, 0xC01C,         /* ldr.w ip, [r4, #28]                 */
+        0xF8CD, 0xC00C,         /* str.w ip, [sp, #12]                 */
+        0xF8D4, 0xC020,         /* ldr.w ip, [r4, #32] ; fn            */
+        0x47E0,                 /* blx  ip                             */
+        0xB004,                 /* add  sp, sp, #16                    */
+        0xBD10,                 /* pop  {r4, pc}                       */
+    };
+    uint32_t page = (uint32_t)kmem_alloc(0x400);
+    if (page < 0x80000000u) { tf_mlog("shim: alloc failed"); return -1; }
+    if (kwrite(page, code, sizeof code) != sizeof code) {
+        tf_mlog("shim: write failed");
+        return -2;
+    }
+    g_shim = page;
+    g_shim_table = page + 0x100;
+    g_shim_out = page + 0x200;
+    /* self-test: the shim must return the same context as the trap call.
+       (Direct kx_call here - shim_call still gates on g_shim_ok.) */
+    uint32_t via_trap = kx_call((kslide_of(kb) + 0x8011307eu) | 1u, 0, 0, 0, 0, 0, 0, 0);
+    uint32_t table[9] = { 0, 0, 0, 0, 0, 0, 0, 0, (kb + TF_VFS_CTX_CUR) | 1u };
+    if (kwrite(g_shim_table, table, sizeof table) != sizeof table) {
+        tf_mlog("shim: table write failed");
+        return -4;
+    }
+    uint32_t via_shim = kx_call((g_shim) | 1u, g_shim_table, 0, 0, 0, 0, 0, 0);
+    char l[120];
+    snprintf(l, sizeof l, "shim: page=0x%x self-test trap=0x%x shim=0x%x",
+             page, via_trap, via_shim);
+    tf_mlog(l);
+    g_shim_ok = (via_trap == via_shim && via_trap != 0xffffffffu);
+    return g_shim_ok ? 0 : -3;
+}
+
+static uint32_t shim_call(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2,
+                          uint32_t a3, uint32_t s0, uint32_t s1, uint32_t s2,
+                          uint32_t s3)
+{
+    if (!g_shim_ok) return 0xffffffffu;
+    kwrite_uint32(g_shim_table + 0x00, a0);
+    kwrite_uint32(g_shim_table + 0x04, a1);
+    kwrite_uint32(g_shim_table + 0x08, a2);
+    kwrite_uint32(g_shim_table + 0x0c, a3);
+    kwrite_uint32(g_shim_table + 0x10, s0);
+    kwrite_uint32(g_shim_table + 0x14, s1);
+    kwrite_uint32(g_shim_table + 0x18, s2);
+    kwrite_uint32(g_shim_table + 0x1c, s3);
+    kwrite_uint32(g_shim_table + 0x20, fn | 1u);
+    return kx_call((g_shim) | 1u, g_shim_table, 0, 0, 0, 0, 0, 0);
+}
+
+/* Read one block through the vnode's own VNOP chain (blockmap + strategy
+   read), log what comes back, then release it delayed-write.  This is the
+   exact operation end_transaction performs on journal-area buffers before
+   they are written - if it fails here, the journal failure is structural. */
+static void tf_probe_block(mach_port_t tp, uint32_t ks, uint32_t vnode,
+                           uint32_t blk, uint32_t size, const char *tag)
+{
+    char l[240];
+    unsigned char hdr[16];
+    uint32_t ctx = kx_call((ks + TF_VFS_CTX_CUR) | 1u, 0, 0, 0, 0, 0, 0, 0);
+    if (ctx < 0x80000000u) {
+        tf_mlog("probe: no context, skipped");
+        return;
+    }
+    kvwrite32(tp, g_shim_out, 0);                       /* bpp slot */
+    uint32_t r = shim_call(ks + TF_BUF_META_BREAD, vnode, blk, 0, size,
+                           ctx, g_shim_out, 0, 0);
+    uint32_t bp = 0;
+    kvread32(tp, g_shim_out, &bp);
+    snprintf(l, sizeof l, "probe %s: vp=0x%x blk=%u size=%u bread=%d bp=0x%x",
+             tag, vnode, blk, size, (int)r, bp);
+    tf_mlog(l);
+    if (r != 0 || bp < 0x80000000u) return;
+    uint32_t dp = shim_call(ks + TF_BUF_DATAPTR, bp, 0, 0, 0, 0, 0, 0, 0);
+    if (dp >= 0x80000000u && kread(dp, hdr, sizeof hdr) == sizeof hdr) {
+        uint32_t w0 = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
+                      ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+        uint32_t w1 = (uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8) |
+                      ((uint32_t)hdr[10] << 16) | ((uint32_t)hdr[11] << 24);
+        uint32_t w2 = (uint32_t)hdr[12] | ((uint32_t)hdr[13] << 8) |
+                      ((uint32_t)hdr[14] << 16) | ((uint32_t)hdr[15] << 24);
+        snprintf(l, sizeof l,
+                 "probe %s: dataptr=0x%x w0=0x%08x w2=0x%08x w3=0x%08x",
+                 tag, dp, w0, w1, w2);
+        tf_mlog(l);
+    } else {
+        tf_mlog("probe: dataptr unreadable");
+    }
+    uint32_t wr = shim_call(ks + TF_BUF_BDWRITE, bp, 0, 0, 0, 0, 0, 0, 0);
+    snprintf(l, sizeof l, "probe %s: bdwrite=%d (release, unchanged content)",
+             tag, (int)wr);
+    tf_mlog(l);
+}
+
+/* Journal-file probe: find jnl->vnode (J+0x18 / J+0x28, whichever points at
+   a vnode of this mount) and read the journal header block through it. */
+static void tf_probe_journal(mach_port_t tp, uint32_t ks, uint32_t hfsmp,
+                             uint32_t mp, const char *tag)
+{
+    char l[160];
+    uint32_t J = 0;
+    kvread32(tp, hfsmp + 0x3bc, &J);
+    if (J < 0x80000000u) { tf_mlog("probe: no journal object"); return; }
+    uint32_t jvnode = 0;
+    static const uint32_t offs[] = { 0x18, 0x28 };
+    for (unsigned i = 0; i < sizeof offs / sizeof offs[0] && !jvnode; i++) {
+        uint32_t v = 0, vmnt = 0;
+        kvread32(tp, J + offs[i], &v);
+        if (v < 0x80000000u) continue;
+        if (kvread32(tp, v + 0x84, &vmnt) == 0 && vmnt == mp) jvnode = v;
+    }
+    snprintf(l, sizeof l, "probe %s: jnl=0x%x jvnode=0x%x", tag, J, jvnode);
+    tf_mlog(l);
+    if (!jvnode) {
+        tf_mlog("probe: journal vnode not identified");
+        return;
+    }
+    /* journal header block: magic 0x4a4e4c78 at offset 0, start @8, end @0x10 */
+    tf_probe_block(tp, ks, jvnode, 0, 1024, tag);
+}
+
+
+
 /* Journal state, straight from hfs-366.70.1 struct journal (armv7, 8-byte
    locks), reached via hfsmp->jnl (+0x3BC).  Proves whether the transaction
    was committed and whether home-location I/O completed; hfs_header_dirty==0
@@ -1396,10 +1557,21 @@ static int tf_ensure_writer(mach_port_t tp, uint32_t hfsmp, uint32_t ks)
 {
     char l[220];
     struct tf_dev_open s;
+    /* The device-open probe is advisory: its offsets are unexercised, and a
+       wrong read must never abort the run - the canary below is the real
+       gate.  Only the returned state decides whether the fallback open is
+       attempted, and even its failure is left to the canary to judge. */
     int sr = dev_open_state(tp, hfsmp, ks, &s);
     dev_open_log(tp, hfsmp, ks, "after-mount");
-    if (sr == 0 && s.bopen && (s.blevel & 2u)) return 0;
-    if (sr != 0 || s.devvp < 0x80000000u || s.dopen < 0x80000000u) return -1;
+    if (sr != 0) {
+        tf_mlog("writer: probe failed (advisory; continuing)");
+        return 0;
+    }
+    if (s.bopen && (s.blevel & 2u)) return 0;
+    if (s.devvp < 0x80000000u || s.dopen < 0x80000000u) {
+        tf_mlog("writer: devvp/dopen unreadable (advisory; continuing)");
+        return 0;
+    }
 
     uint32_t get = kx_call((ks + 0x800fe440u) | 1u, s.devvp, 0, 0, 0, 0, 0, 0);
     uint32_t dev = 0, proc = 0, op = 0xffffffffu, put = 0xffffffffu;
@@ -1412,10 +1584,12 @@ static int tf_ensure_writer(mach_port_t tp, uint32_t hfsmp, uint32_t ks)
     snprintf(l, sizeof l, "writer: fallback get=%u dev=0x%x proc=0x%x open=%u put=%u",
              get, dev, proc, op, put);
     tf_mlog(l);
-    if (get != 0 || op != 0) return -2;
+    if (get != 0 || op != 0) return 0;   /* advisory: the canary decides */
     sr = dev_open_state(tp, hfsmp, ks, &s);
     dev_open_log(tp, hfsmp, ks, "after-fallback");
-    return (sr == 0 && s.bopen && (s.blevel & 2u)) ? 0 : -3;
+    if (!(sr == 0 && s.bopen && (s.blevel & 2u)))
+        tf_mlog("writer: still not writer after fallback (advisory)");
+    return 0;
 }
 
 static int tf_read_journal(mach_port_t tp, uint32_t hfsmp,
@@ -1487,6 +1661,14 @@ static int tf_commit(mach_port_t tp, uint32_t hfsmp, uint32_t ks,
         fl2 = kx_call((ks + 0x81167368u) | 1u, a.J, 3, 0, 0, 0, 0, 0);
         ul = kx_call((ks + 0x8118eb58u) | 1u, hfsmp, 0, 0, 0, 0, 0, 0);
     }
+    /* Durability tail, decoded from hfs_flush in the kernelcache: option 5
+       is journal_flush plus the device dirty-buffer flush (buf_flushdirtyblks
+       on hfs_devvp) - the unmount-equivalent.  A normal reboot(4) skips
+       sync(), so this is the only thing pushing the journal-area and
+       volume-header buffers through the driver. */
+    uint32_t fl5 = 0xffffffffu;
+    if (fl1 == 0)
+        fl5 = kx_call((ks + 0x8118f7ccu) | 1u, hfsmp, 5, 0, 0, 0, 0, 0);
     rr = tf_read_journal(tp, hfsmp, &b);
     if (rr != 0) {
         snprintf(l, sizeof l, "journal %s post-read failed=%d", phase, rr);
@@ -1495,13 +1677,13 @@ static int tf_commit(mach_port_t tp, uint32_t hfsmp, uint32_t ks,
     }
     tf_journal_state_log(phase, "post", &b);
     snprintf(l, sizeof l,
-             "commit %s: lock=%u flush=%u vh=%u flush2=%u unlock=%u flags=0x%x abort=%u whf=%u err=%u cur=0x%x active=0x%x start=0x%x end=0x%x seq=0x%x",
-             phase, lk, fl1, vh, fl2, ul, b.flags, b.aborted, b.header_failed,
+             "commit %s: lock=%u flush=%u vh=%u flush2=%u unlock=%u full=%u flags=0x%x abort=%u whf=%u err=%u cur=0x%x active=0x%x start=0x%x end=0x%x seq=0x%x",
+             phase, lk, fl1, vh, fl2, ul, fl5, b.flags, b.aborted, b.header_failed,
              b.last_error, b.cur_tr, b.active_tr, b.start, b.end, b.sequence);
     tf_mlog(l);
     /* hfs_lock_global/hfs_unlock_global are void; their observed r0 values are
        diagnostic only.  The journal and volume-header routines return status. */
-    if (fl1 != 0 || (flush_header && (vh != 0 || fl2 != 0))) return -2;
+    if (fl1 != 0 || (flush_header && (vh != 0 || fl2 != 0 || fl5 != 0))) return -2;
     return tf_journal_healthy(&b) ? 0 : -3;
 }
 
@@ -1607,6 +1789,14 @@ int tessera_run(unsigned char *data, unsigned len)
     r = tf_ensure_writer(tp, hfsmp, ks);
     if (r != 0) { kx_term(); return tf_fail(r, "writer-open"); }
     tf_mlog("phase mount: rw with writer open");
+
+    /* Report 152's open question, answered in one landing: do journal-area
+       and device reads (blockmap + strategy) work at all after the upgrade?
+       Read-only probes; the canary below still gates all heavy work. */
+    if (shim_init(tp, kb) != 0)
+        tf_mlog("shim: unavailable; probes skipped (canary still gates)");
+    if (g_shim_ok)
+        tf_probe_journal(tp, ks, hfsmp, mp, "pre-canary");
 
     /* The canary is the gate for all heavy rootfs work.  It must create a
        fresh catalog transaction, fsync its data, commit the journal with wait
