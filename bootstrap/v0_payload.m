@@ -15,6 +15,10 @@
 #include <sys/select.h>
 #include <dirent.h>
 #include <spawn.h>
+#include <netdb.h>
+#include <sys/sysctl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #import "v0rtex.h"
 #import "offsets.h"
 
@@ -61,7 +65,10 @@ extern char **environ;
 #define TESSERA_UNTETHER 0
 #endif
 #ifndef TESSERA_SITE
-#define TESSERA_SITE 1
+#define TESSERA_SITE 0
+#endif
+#ifndef TESSERA_PROBE
+#define TESSERA_PROBE 1
 #endif
 #ifndef TESSERA_PATCHCHECK
 #define TESSERA_PATCHCHECK 0
@@ -1962,6 +1969,62 @@ static int tf_purge_caches(const char *dir, const char *const *prefixes, int np)
     return removed;
 }
 
+static int tf_http_post(const char *host, int port, const char *path, const char *body)
+{
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    char ps[8];
+    snprintf(ps, sizeof ps, "%d", port);
+    if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) return -1;
+    int fd = socket(res->ai_family, res->ai_socktype, 0);
+    if (fd < 0) { freeaddrinfo(res); return -2; }
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+    if (rc != 0) { close(fd); return -3; }
+    char req[600];
+    int n = snprintf(req, sizeof req,
+        "POST %s HTTP/1.0\r\nHost: %s\r\nContent-Type: text/plain\r\n"
+        "Content-Length: %lu\r\nConnection: close\r\n\r\n%s",
+        path, host, (unsigned long)strlen(body), body);
+    ssize_t w = write(fd, req, (size_t)n);
+    char buf[64];
+    ssize_t rd = read(fd, buf, sizeof buf);
+    close(fd);
+    (void)rd;
+    return (w == (ssize_t)n) ? 0 : -4;
+}
+
+static char *tf_beacon_path(void)
+{
+    static char bp[240];
+    bp[0] = 0;
+    if (!g_data || g_len < 8) return bp;
+    unsigned off = 0;
+    while (off + 4 <= g_len) {
+        uint32_t nl = le32(g_data + off); off += 4;
+        if (!nl || nl > 200 || off + nl + 4 > g_len) break;
+        char name[201];
+        memcpy(name, g_data + off, nl); name[nl] = 0; off += nl;
+        uint32_t dl = le32(g_data + off); off += 4;
+        if (off + dl > g_len) break;
+        off += dl;
+        if (strlen(name) > 7 && memcmp(name, "beacon:", 7) == 0) {
+            snprintf(bp, sizeof bp, "%s", name + 7);
+            break;
+        }
+    }
+    return bp;
+}
+
+static int tf_beacon(const char *body)
+{
+    char *bp = tf_beacon_path();
+    if (!bp[0]) return -1;
+    return tf_http_post("tessera.nnx.fyi", 80, bp, body);
+}
+
 static int tf_run(char *const argv[], const char *logpath, int *exitcode)
 {
     *exitcode = -1;
@@ -2008,6 +2071,22 @@ int tessera_run(unsigned char *data, unsigned len)
     while (1) sleep(1);   /* never return into the stale JIT stub */
 #endif
     g_data = data; g_len = len;
+    /* device guard: this payload only ever wrote for iPhone5,1 / 10.3.3.
+       Refuse everything else before the first kernel or filesystem write. */
+    {
+        char model[64];
+        size_t msz = sizeof model;
+        if (sysctlbyname("hw.machine", model, &msz, NULL, 0) == 0 &&
+            strcmp(model, "iPhone5,1") != 0) {
+            char lg[160];
+            snprintf(lg, sizeof lg, "guard: unsupported device %s; no writes", model);
+            tf_mlog(lg);
+            char body[120];
+            snprintf(body, sizeof body, "jb=u model=%s", model);
+            tf_beacon(body);
+            while (1) sleep(1);
+        }
+    }
     uint32_t kb = 0, mp = 0, hfsmp = 0;
     tf_mark("root", "pre");
     mach_port_t tp = tf_root(&kb, &mp);
@@ -2071,6 +2150,33 @@ int tessera_run(unsigned char *data, unsigned len)
     }
     sleep(8);
     while (1) sleep(1);
+#endif
+#if TESSERA_PROBE
+    g_netlog_on = 1;
+    {
+        char l[400];
+        struct stat st;
+        int dpkg = access("/usr/bin/dpkg", X_OK) == 0;
+        int lc = access("/bin/launchctl", F_OK) == 0;
+        int st2 = stat("/etc/racoon/stage2", &st) == 0 && st.st_size == 524288;
+        int bf = access("/Applications/Breakfast.app/Info.plist", F_OK) == 0;
+        uint32_t pe = 0;
+        kvread32(tp, kslide_of(kb) + 0x803fe20cu, &pe);
+        snprintf(l, sizeof l, "probe: dpkg=%d launchctl=%d stage2=%d breakfast=%d pe=%u",
+                 dpkg, lc, st2, bf, pe);
+        tf_mlog(l);
+        int jb = (dpkg && st2) ? 1 : 0;
+        {
+            char body[160];
+            snprintf(body, sizeof body, "jb=%d dpkg=%d stage2=%d breakfast=%d pe=%u",
+                     jb, dpkg, st2, bf, pe);
+            int hr = tf_beacon(body);
+            snprintf(l, sizeof l, "probe: beacon rc=%d", hr);
+            tf_mlog(l);
+        }
+        sleep(10);
+        while (1) sleep(1);
+    }
 #endif
 #if TESSERA_ICONFIX
     g_netlog_on = 1;

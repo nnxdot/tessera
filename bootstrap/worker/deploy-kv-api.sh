@@ -12,7 +12,7 @@ TOK=${CLOUDFLARE_API_TOKEN:-}
 [ -n "$TOK" ] || { echo "missing API token: put it in bootstrap/.token or set CLOUDFLARE_API_TOKEN" >&2; exit 1; }
 NS=${TESSERA_KV_ID:-3dd08a1dff5a4d0685ffefd34e868121}
 ACC=${TESSERA_ACCOUNT_ID:-18e66a7b4c9d97a38b3948d89ab0ab6f}
-OUT=${TESSERA_BUILD:-/tmp/stage0/outsite2}
+OUT=${TESSERA_BUILD:-/tmp/stage0/outsite3}
 STAGE0=${STAGE0:-$ROOT/stage0/stage0.tar}
 [ -f "$STAGE0" ] || STAGE0=/Volumes/Expansion/tessera-work/stage0/stage0.tar
 
@@ -45,6 +45,12 @@ PY
 }
 
 put file:run.html      "$OUT/site.html"
+put file:index.html    "$ROOT/../site/index.html"
+if [ -f "$OUT/probe.html" ]; then
+    put file:probe.html   "$OUT/probe.html"
+    put file:probe.dylib  "$OUT/probe.dylib"
+    put file:probe.js     "$OUT/probe.js"
+fi
 put file:v0map.js      "$OUT/v0map.js"
 put file:v0rtex.dylib  "$OUT/v0rtex.dylib"
 put file:__stage0.tar  "$STAGE0"

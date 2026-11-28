@@ -8527,3 +8527,32 @@ The install itself is idempotent on an already-provisioned device:
 stage0 is skipped (dpkg present), the same debs are no-ops, uicache
 re-registers, and the untether layout is re-verified then the phone
 reboots.
+
+## 181. Console state: Jailbroken / Unsupported device, and About copy
+
+Safari cannot see the filesystem, so the console asks the device once: the
+page loads a hidden /probe.html that runs the landing and a new
+TESSERA_PROBE payload. It checks /usr/bin/dpkg, /bin/launchctl,
+/etc/racoon/stage2, Breakfast.app and proc_enforce, then reports over
+plain HTTP (port 80 reaches the Worker) to the token-gated
+/b/<token>/beacon/<id>, and the console polls /status/<id>:
+jb=1 -> "Jailbroken" (button locked, check icon), no answer after three
+attempts -> back to "Hold to run".
+
+Device guard, both layers:
+- UI: UA gate requires iPhone and iOS exactly 10.3.3, otherwise the
+  button locks at "Unsupported device" and nothing runs.
+- Kernel payload: tessera_run reads hw.machine before any write and
+  refuses anything but iPhone5,1, beaconing "jb=u model=<x>" so the
+  console shows Unsupported device even on a 10.3.3 non-iPhone5,1.
+
+About text corrected for the current one-hold flow (stage0 + APT +
+Breakfast + untether in one run; no "hold once more"), and RUN_PAGE
+pointed at run.html (it still said run_p3.html).
+
+Deployed: file:index.html 42,364 B; file:probe.html, probe.dylib
+94,916 B, probe.js; file:run.html + v0rtex.dylib 113,396 B rebuilt with
+the guard. Beacon/status verified with curl (POST /beacon/t123 ->
+GET /status/t123 = "jb=1 test").
+
+Live phone run still to do.

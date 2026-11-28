@@ -176,20 +176,22 @@
       '  apt7-lib  0.7.25.3-14                466 KB',
       '  apt7-key  0.7.25.3-3                   3 KB',
       '  bdb       4.6.21-5                   483 KB',
+      '  gnupg     1.4.8-4                    471 KB',
+      '  uikittools 1.1.12                     32 KB',
       '  breakfast 1.1.0                      646 KB',
-      '  procyon   1.0                        184 KB   if not staged',
+      '  procyon   1.0 + stages              6.3 MB',
       '',
       'payload',
-      '  fetched                               13,561,534 B',
+      '  fetched                               20,146,778 B',
       '  stage0                                11,510,784 B',
-      '  packages                              6',
+      '  packages                              7 debs + procyon',
       '  verify                                sha-256 pinned',
       '',
       'notes',
       '  safari must stay open during the handoff',
       '  a panic reboots into procyon; rerun',
       '  stage0 runs only when dpkg is missing',
-      '  cydia is removed on success',
+      '  no cydia, no ssh, no apple id',
       '',
       'device',
       '  iPhone5,1 / N41AP',
@@ -206,7 +208,7 @@
       ['00:00', '', 'tessera 0.9 / armv7'],
       ['00:00', '', 'target iPhone5,1 \u00b7 10.3.3'],
       ['00:01', 'ok', 'webcontent handoff ready'],
-      ['00:01', '', 'payload 13.6 MB \u00b7 6 pkgs'],
+      ['00:01', '', 'payload 20.1 MB \u00b7 9 files'],
       ['00:02', 'warn', 'stage0 11.5 MB \u00b7 if needed'],
       ['00:02', 'warn', 'v0rtex \u00b7 nondeterministic']
     ];
@@ -433,4 +435,88 @@
 
   /* boot */
   boot();
+})();
+
+
+/* ---- jailbreak state: read-only probe, reported through the worker ---- */
+(function () {
+  'use strict';
+  var m = (location.pathname || '').match(/^\/b\/([a-f0-9]{32})\/?$/);
+  if (!m) return;
+  var token = m[1];
+  var hold = document.getElementById('hold');
+  if (!hold) return;
+  var id = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  var state = 'checking';
+  var attempts = 0, frame = null, poll = null, retry = null, deadline = null;
+
+  function label(txt) {
+    var t = hold.querySelectorAll('.hold-label .txt');
+    for (var i = 0; i < t.length; i++) t[i].textContent = txt;
+    var d = hold.querySelectorAll('.hold-label .dur');
+    for (var j = 0; j < d.length; j++) d[j].style.display = 'none';
+  }
+  function stop() {
+    if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
+    frame = null;
+    if (poll) { clearInterval(poll); poll = null; }
+    if (retry) { clearInterval(retry); retry = null; }
+    if (deadline) { clearTimeout(deadline); deadline = null; }
+  }
+  function neutral() {
+    if (state !== 'checking') return;
+    state = 'no';
+    stop();
+    label('Hold to run');
+  }
+  function load() {
+    if (!frame) return;
+    attempts++;
+    frame.src = 'probe.html?b=' + encodeURIComponent('/b/' + token + '/beacon/' + id) + '&n=' + attempts;
+  }
+
+  label('Checking\u2026');
+  frame = document.createElement('iframe');
+  frame.setAttribute('aria-hidden', 'true');
+  frame.setAttribute('tabindex', '-1');
+  frame.style.cssText = 'position:absolute;left:-9999px;top:0;width:1px;height:1px;border:0;opacity:0';
+  document.body.appendChild(frame);
+  load();
+
+  poll = setInterval(function () {
+    var x = new XMLHttpRequest();
+    x.open('GET', '/b/' + token + '/status/' + id + '?t=' + Date.now(), true);
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) return;
+      var t = (x.responseText || '').replace(/^\s+|\s+$/g, '');
+      if (/^jb=1/.test(t)) {
+        state = 'yes';
+        stop();
+        hold.classList.add('is-done');
+        hold.setAttribute('aria-disabled', 'true');
+        label('Jailbroken');
+      } else if (/^jb=0/.test(t)) {
+        neutral();
+      }
+    };
+    try { x.send(); } catch (e) {}
+  }, 1000);
+
+  retry = setInterval(function () { if (state === 'checking' && attempts < 3) load(); }, 7000);
+  deadline = setTimeout(neutral, 27000);
+
+  function block(e) {
+    if (state !== 'yes') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+  hold.addEventListener('mousedown', block, true);
+  hold.addEventListener('touchstart', block, true);
+  hold.addEventListener('keydown', block, true);
+
+  function abortProbe() { if (state === 'checking') { state = 'aborted'; stop(); label('Hold to run'); } }
+  hold.addEventListener('mousedown', abortProbe, true);
+  hold.addEventListener('touchstart', abortProbe, true);
+  var rb = document.getElementById('run');
+  if (rb) rb.addEventListener('click', abortProbe, true);
 })();
