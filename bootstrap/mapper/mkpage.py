@@ -87,10 +87,15 @@ if mode == "loader":
         15: "(V0MAP.extra.malloc+slide)>>>0",
         16: "V0MAP.textend",
         17: "V0MAP.datasize",
-        18: "0x1802",
+        # mmap flags word (L_imgflags in the loader, sentinel 18): private
+        # committed MAP_PRIVATE|MAP_ANON, no MAP_JIT (report 156).
+        18: "0x1002",
         # Trampoline destination: plain poolStart.  A 16 MB displacement puts
         # it outside the mapped JIT pool and the loader never runs (report 154).
         19: "(poolStart>>>0)",
+        # gCode: the loader's pool-walk fallback must not copy over the code
+        # it is itself running from (report 156).
+        20: "(gCode & ~1)>>>0",
     }
 else:
     # ad-hoc blobs patch their own syslog literal (sentinel 1)

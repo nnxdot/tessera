@@ -7629,3 +7629,22 @@ disagree on the fix.  Consensus and decisions:
      the fully verified success path.
    - Asset audit before any landing: size <= 147456, slen == 960, run <
      textend, stamps == dylib mtime, staged-file hashes.
+
+## 157. Old loader + new payload (merged build, ?n=32)
+
+n=31 (old page + old payload) proved the landing machinery still works: syslog
+showed the loader letters P2a62000 C2a62000 K2a62000 E2a696f8 - destination,
+copy, rebase/mprotect, and the entry address (base + 0x76f8 = V0MAP.run).  So
+the chain and loader are fine; the regenerated page (new loader blob/patch
+layout) was the regression: with it every attempt stopped at START/GW and never
+reached BUILT.
+
+Merged build ?n=32: loader.S restored to the pre-merge (proven) version, new
+payload (147456 image, journal detach, canary-first, tessera-state markers)
+behind it, 24 pins.  Attempt reached TAR/PAYLOAD dyl=155648, START, GW, A0,
+A1 ok, A1b ok, ADDRS, A2, A3 - further than the new page but still short of
+A4/POOL/BUILT/HOT, so the entry was not reached on that attempt.
+
+Landing remains the limiting factor.  When the groom completes, the expected
+sequence is P/C/K/E (syslog) then "TESS phase entry: begin" and markers under
+/var/mobile/Media/tessera-state.

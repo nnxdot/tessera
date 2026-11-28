@@ -57,7 +57,9 @@ for i in range(nsyms):
     s = data[stroff + n_strx:].split(b"\0")[0].decode("latin1")
     if n_type & 0x0e in (0x0e,) or (n_type & 1 and s):
         syms[s] = n_value
-    if s == "_run_v0rtex_payload":
+    if s == "_run_v0rtex_payload" and entry is None:
+        entry = n_value
+    if s == "_tessera_run":
         entry = n_value
 
 # ---- rebases -------------------------------------------------------------
