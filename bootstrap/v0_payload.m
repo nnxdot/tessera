@@ -1200,6 +1200,12 @@ static void tf_journal_state_log(const char *phase, const char *when,
 static int tf_commit(mach_port_t tp, uint32_t hfsmp, uint32_t ks,
                      const char *phase, int flush_header)
 {
+#if TESSERA_SEMI
+    /* Nothing is persisted in a semi-untether session: the live buffer cache
+       and the AMFI patches are the jailbreak.  Skip all journal work. */
+    (void)tp; (void)hfsmp; (void)ks; (void)phase; (void)flush_header;
+    return 0;
+#endif
     char l[300];
     struct tf_journal_state a, b;
     /* Journal reads stay as diagnostics; with the journal detached they
@@ -1568,12 +1574,19 @@ int tessera_run(unsigned char *data, unsigned len)
     vh_disk_log("complete");
     journal_log(tp, hfsmp, "complete");
     tf_mark("complete", "post");
+#if TESSERA_SEMI
+    tf_mlog("SEMI READY: session jailbroken (no reboot)");
+    tf_mark("complete", "post");
+    kx_term();
+    return 0;
+#else
     tf_mlog("phase complete: install durable; reboot RB_NOSYNC");
     tf_mark("reboot", "pre");
     kx_term();
     sleep(1);
     reboot(4);
     return tf_fail(-27, "reboot-returned");
+#endif
 }
 
 

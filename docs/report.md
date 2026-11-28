@@ -7805,3 +7805,55 @@ value the page calls "jwf" is not the thunk entry on this build (it may be the
 address of the jitWriteFunction variable, or a stub). Next step is offline: decode
 these bytes (or read the pointer stored at jwf first) and locate
 startOfFixedWritableMemoryPool, then write the loader at alias + (code - pool).
+
+## 160. The writable-alias decode, proved against the 10.3.3 armv7s cache
+
+The JIT landing failed at findMirror because the value at JSC::jitWriteFunction
+is not a runtime-generated thunk: on armv7 jitWriteThunkGenerator returns
+createSelfManagedCodeRef(&genericWriteToJITRegion - 1), so jitWriteFunction is
+a cached Thumb pointer that tracks the dyld slide. Device: 0x20776ac3 at
+slide 0x1d84000 -> static 0x1e9f2ac3 (0x1e9f2ac2 for the code).
+
+Safari-603.3.8 sources confirm the shape:
+
+    static uintptr_t startOfFixedWritableMemoryPool;
+    static void genericWriteToJITRegion(off_t offset, const void* data, size_t n)
+    { memcpy((void*)(startOfFixedWritableMemoryPool + offset), data, n); }
+
+and initializeSeparatedWXHeaps sets startOfFixedWritableMemoryPool to the
+mach_vm_remap of jitBase (pool base + one page), mprotects jitBase R-X and the
+alias RW, and startOfFixedExecutableMemoryPool = jitBase.
+
+32 bytes at 0x1e9f2ac2 (read on device, also found at cache file 0x49f2ac2,
+mapping 1 = RX, VA 0x1a000000 + offset):
+
+    46f68a11 c1f60711 79440968 08441146 1a4698f2 f6bcb0b5
+
+    movw r1, #0x698a ; movt r1, #0x1907 ; add r1, pc ; ldr r1,[r1]
+    add r0, r1 ; mov r1,r2 ; mov r2,r3 ; b.w memcpy
+
+so G = pc(add) + imm = 0x1e9f2ace + 0x1907698a = 0x37a69458. G lies in cache
+mapping 2 (RW, VA 0x34cb4000..0x3872c000) and is zero-filled __bss in the file
+(file offset 0x1da69458). The runtime value at G is the alias base; the write
+target for pool offset off is alias + off, with no bias.
+
+Call entry: MacroAssemblerCodeRef stores m_codePtr first, so JITCode+0x0C is
+m_ref.m_codePtr (the call entry, Thumb-decorated) and DirectJITCode+0x14 is
+m_withArityCheck (JITCode::execute uses addressForCall(MustCheckArity) when the
+proto frame needs it). The page now plants the blob at both entries when they
+differ, and calls fx(1,2,3) with exact arity.
+
+Page changes (run_go.html / run.html, served as ?n=44):
+- aliasCandidates(): decodes movw/movt+add pc from jitWriteFunction, adds
+  g, g-4, g+4, and the offline slot 0x37a69458+slide; landJIT accepts only a
+  candidate whose alias view matches the executable view for 3 words.
+- removes the invalid direct-write path (the pool is R-X on iOS 10).
+- plants at code and at the arity entry; verifies through the exec view.
+- cache hygiene: 1 MB L1-D stream (writeback), then 600/1400 distinct
+  new Function JIT bodies executed to evict L1-I; three attempts, each with
+  a bigger eviction, before falling back to the chain.
+
+Marks: JWF/JWG (stub bytes and decoded slot), J3 g/alias/dst/match=N/3,
+J3V, J3A (arity), J4V ok w0=e3a00000, J5 CALL fx() att=N ic=..., then the
+loader and TESS phase entry. A J6 means the write verified but the fetched
+code was stale or the target was not fx (fallback follows).
