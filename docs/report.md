@@ -8463,3 +8463,38 @@ root:wheel 4755 helper at /usr/libexec/breakfast/breakfast-helper and the
 real apt/dpkg installed. That closes the original goal: a working,
 persistent jailbreak with the user's bootstrap app, installed and driven
 entirely through the private web page.
+
+## 179. Site wiring: installer payload + page built; upload blocked on token
+
+tessera.nnx.fyi is a Worker over KV (namespace 3dd08a1d...,
+account 18e66a7b...). Its console hands off to /run.html, which fetches
+the artifacts from the same origin and passes them to the dylib as a
+length-prefixed blob; v0_payload.m already ingests that blob
+(tf_stage_payload, SHA-256 checked) and writes the files to TMPDIR.
+
+Built TESSERA_SITE (payload) and the multi-file page:
+- stage0 extract only when /usr/bin/dpkg is absent;
+- /bin/launchctl stub;
+- dpkg A (gnupg, berkeleydb), B (apt7-lib, apt7-key, apt7);
+- uikittools + breakfast, then uicache (icon on a fresh restore);
+- then the proven untether install, including the /etc/racoon/stage2
+  copy, the stock disabled.plist restore, verify, sync and reboot.
+TF_MAX_DEBS went 5 -> 7 for gnupg/uikittools (hashes in items[]).
+mkpage.py accepts TESSERA_NAMES so the page fetches the real file set
+instead of pad.bin.
+
+Build trap found: mode blocks end in `while (1) sleep(1)`, so any mode
+still enabled above the site block made the compiler drop everything
+after it as unreachable (the 95,336-byte build that silently lacked the
+untether code). All mode flags are now 0 except TESSERA_SITE.
+
+Build: /tmp/stage0/outsite2 (site.html 9,958 B, v0rtex.dylib 113,160 B,
+audit ok, size 96 KB < 144 KB). Upload script:
+bootstrap/worker/deploy-kv-api.sh (curl only, token from
+bootstrap/.token or $CLOUDFLARE_API_TOKEN, verifies stage0/procyon
+hashes, uploads file:run.html, v0map.js, v0rtex.dylib, the two tars and
+seven deb: keys).
+
+BLOCKED: /tmp/tessera/bootstrap/.token does not exist, and the cached
+wrangler OAuth token expired 2026-11-28T02:49 (API 403). Nothing has
+been uploaded yet.

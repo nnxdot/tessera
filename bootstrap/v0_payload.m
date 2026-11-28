@@ -60,6 +60,9 @@ extern char **environ;
 #ifndef TESSERA_UNTETHER
 #define TESSERA_UNTETHER 0
 #endif
+#ifndef TESSERA_SITE
+#define TESSERA_SITE 1
+#endif
 #ifndef TESSERA_PATCHCHECK
 #define TESSERA_PATCHCHECK 0
 #endif
@@ -97,7 +100,7 @@ extern char **environ;
 #define TESSERA_ICONFIX 0
 #endif
 #ifndef TESSERA_ICONREG
-#define TESSERA_ICONREG 1
+#define TESSERA_ICONREG 0
 #endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
@@ -170,6 +173,8 @@ static struct item items[] = {
     { "berkeleydb_4.6.21-5_iphoneos-arm.deb",     "6754bcc64405a837c900040420838378d81e9e1df8ea70ae50ed4f91a33d8971" },
     { "apt7_0.7.25.3-9_iphoneos-arm.deb",         "09e9b0dba087ee93385b8591f3d2e0005d78187e95d8633525fd92cf045f69ab" },
     { "com.breakfast.app_1.1.0_iphoneos-arm.deb", "a5c59216c997290d17bbb596525e14694a7b6aef8e3c7d7f25e105191c291f5f" },
+    { "gnupg_1.4.8-4_iphoneos-arm.deb", "9ead71f65ad62e95b31cc821dd6e7b6a3dbd930a7a49e96f280a2988288f5187" },
+    { "uikittools_1.1.12_iphoneos-arm.deb", "6c8d484763f0fd83c70d9bd660d2a0daca6175b6898a624a3ca256f08d9399e0" },
     { "com.staturnz.procyon_1.0_iphoneos-arm.deb", "a186d1499a1ef1d04503795922a2e041ab35f67b51f625c9bd47c93d8bcd2614" },
     { "__procyon.tar", "ba35eafc2b3c1dc128b92362f58e4e2d82402f640add880efcc98027948312f4" },
 };
@@ -1041,7 +1046,7 @@ static void vh_disk_log(const char *tag)
     tf_mlog(l);
 }
 
-#define TF_MAX_DEBS 5
+#define TF_MAX_DEBS 7
 #define TF_JOURNAL_INVALID 0x00020000u
 #define TF_JOURNAL_BAD_FLAGS 0x00070000u
 
@@ -1064,6 +1069,8 @@ static const char *tf_deb_names[TF_MAX_DEBS] = {
     "berkeleydb_4.6.21-5_iphoneos-arm.deb",
     "apt7_0.7.25.3-9_iphoneos-arm.deb",
     "com.breakfast.app_1.1.0_iphoneos-arm.deb",
+    "gnupg_1.4.8-4_iphoneos-arm.deb",
+    "uikittools_1.1.12_iphoneos-arm.deb",
 };
 
 static int tf_deb_index(const char *name)
@@ -1093,7 +1100,7 @@ static int tf_stage_payload(const char *dir, struct tf_stage *st)
     size_t off = 0;
     memset(st, 0, sizeof *st);
 
-#if TESSERA_UNTETHER
+#if TESSERA_UNTETHER && !TESSERA_SITE
     /* Untether install needs only the installed-state tar; the bootstrap
        stage0 tar and the debs are not used by this path. */
     {
@@ -2989,7 +2996,74 @@ int tessera_run(unsigned char *data, unsigned len)
         return tf_fail(-7, "hfs-validate");
     tf_mark("mount", "post");
 
-#if TESSERA_UNTETHER
+#if TESSERA_UNTETHER || TESSERA_SITE
+#if TESSERA_SITE
+    {
+        char l[360];
+        int ec = -1, r;
+        /* 1. stage0 (only on a clean rootfs) */
+        if (access("/usr/bin/dpkg", X_OK) != 0) {
+            int ue0 = g_untar_errors, uf0 = g_untar_fsync_errors;
+            g_untar_skip_boot_links = 1;
+            int er = extract_tgz(st.stage0, "");
+            g_untar_skip_boot_links = 0;
+            snprintf(l, sizeof l, "site: stage0 rc=%d errs=%d fsync=%d dpkg=%d",
+                     er, g_untar_errors - ue0, g_untar_fsync_errors - uf0,
+                     access("/usr/bin/dpkg", X_OK) == 0);
+            tf_mlog(l);
+            if (er != 0 || access("/usr/bin/dpkg", X_OK) != 0) return tf_fail(-20, "site-stage0");
+        } else tf_mlog("site: dpkg already installed; skipping stage0");
+        /* 2. dpkg requires launchctl on PATH */
+        if (access("/bin/launchctl", F_OK) != 0) {
+            int fd = open("/bin/launchctl", O_CREAT | O_WRONLY | O_TRUNC, 0755);
+            if (fd >= 0) { ssize_t w = write(fd, "#!/bin/sh\nexit 0\n", 17); (void)w; fsync(fd); close(fd); }
+            chmod("/bin/launchctl", 0755);
+            tf_mlog("site: launchctl stub written");
+        }
+        /* 3. debs, in the dependency order proven on device */
+        {
+            const char *lg = "/var/root/tessera_site.log";
+            unlink(lg);
+            int ig = tf_deb_index("gnupg_1.4.8-4_iphoneos-arm.deb");
+            int ib = tf_deb_index("berkeleydb_4.6.21-5_iphoneos-arm.deb");
+            int il = tf_deb_index("apt7-lib_0.7.25.3-14_iphoneos-arm.deb");
+            int ik = tf_deb_index("apt7-key_0.7.25.3-3_iphoneos-arm.deb");
+            int ia = tf_deb_index("apt7_0.7.25.3-9_iphoneos-arm.deb");
+            int ibf = tf_deb_index("com.breakfast.app_1.1.0_iphoneos-arm.deb");
+            int iu = tf_deb_index("uikittools_1.1.12_iphoneos-arm.deb");
+            if (ig < 0 || ib < 0 || il < 0 || ik < 0 || ia < 0 || ibf < 0 || iu < 0)
+                return tf_fail(-21, "site-deb-index");
+            char *a1[] = { "/usr/bin/dpkg", "-i", st.debs[ig], st.debs[ib], NULL };
+            r = tf_run(a1, lg, &ec);
+            snprintf(l, sizeof l, "site: dpkg A r=%d exit=%d", r, ec);
+            tf_mlog(l);
+            if (r == 0 && (ec == 0 || ec == 1)) {
+                char *a2[] = { "/usr/bin/dpkg", "-i", st.debs[il], st.debs[ik], st.debs[ia], NULL };
+                r = tf_run(a2, lg, &ec);
+                snprintf(l, sizeof l, "site: dpkg B r=%d exit=%d", r, ec);
+                tf_mlog(l);
+            }
+            if (access("/usr/bin/apt-get", X_OK) == 0) {
+                char *a3[] = { "/usr/bin/dpkg", "-i", "--force-depends", st.debs[iu], NULL };
+                r = tf_run(a3, lg, &ec);
+                snprintf(l, sizeof l, "site: dpkg uikittools r=%d exit=%d", r, ec);
+                tf_mlog(l);
+                char *a4[] = { "/usr/bin/dpkg", "-i", st.debs[ibf], NULL };
+                r = tf_run(a4, lg, &ec);
+                snprintf(l, sizeof l, "site: dpkg breakfast r=%d exit=%d", r, ec);
+                tf_mlog(l);
+                if (access("/usr/bin/uicache", X_OK) == 0) {
+                    char *a5[] = { "/usr/bin/uicache", NULL };
+                    r = tf_run(a5, lg, &ec);
+                    snprintf(l, sizeof l, "site: uicache r=%d exit=%d", r, ec);
+                    tf_mlog(l);
+                }
+            }
+            tf_logtail("site", lg, 700);
+        }
+        tf_mlog("site: bootstrap done; installing untether");
+    }
+#endif
     /* Rootfs writes work.  Replicate procyon's install() properly:
        the untether boot code requires the ORIGINAL loader at
        /usr/libexec/wifiFirmwareLoaderLegacy_orig (it swaps the namecache

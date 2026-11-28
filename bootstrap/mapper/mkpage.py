@@ -29,7 +29,11 @@ src = template.read_text()
 # pre-staged over AFC and verified natively by the payload.
 i = src.index("    var names=[")
 j = src.index("];", i) + 2
-src = src[:i] + "    var names=['pad.bin'];" + src[j:]
+_names = os.environ.get("TESSERA_NAMES")
+if _names:
+    src = src[:i] + "    var names=" + _names + ";" + src[j:]
+else:
+    src = src[:i] + "    var names=['pad.bin'];" + src[j:]
 
 src = src.replace('if(!payloadData||!dylibData){ mark(\'RESULT noaddr\'); return; }',
                   'if(!dylibData){ mark(\'RESULT noaddr\'); return; }')
