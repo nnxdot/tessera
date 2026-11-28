@@ -7857,3 +7857,38 @@ Marks: JWF/JWG (stub bytes and decoded slot), J3 g/alias/dst/match=N/3,
 J3V, J3A (arity), J4V ok w0=e3a00000, J5 CALL fx() att=N ic=..., then the
 loader and TESS phase entry. A J6 means the write verified but the fetched
 code was stale or the target was not fx (fallback follows).
+
+## 161. Alias decode independently verified; landing hardened
+
+GLM (Safari-603.3.8 sources) confirmed every leg of the alias derivation:
+
+- startOfFixedWritableMemoryPool is assigned exactly once, to the
+  mach_vm_remap(VM_FLAGS_ANYWHERE) of jitBase, and the alias covers the JIT
+  region 1:1; destination = alias + (dst - startOfFixedExecutableMemoryPool),
+  no bias or masking.  jitWriteFunction is published after that assignment, so
+  a non-null value implies the alias exists.
+- ADD (register) T2 reads PC as instr_addr+4 with no Align(4); G =
+  0x1e9f2ace + 0x1907698a = 0x37a69458.  (The Align(4) variant would not be
+  word-aligned, which also rules it out.)
+- genericWriteToJITRegion/performJITMemcpy do no cache maintenance; JSC flushes
+  later in LinkBuffer::performFinalization via
+  sys_cache_control(kCacheFunctionPrepareForExecution).  So a write made from
+  JS must force coherence itself: dirty L1-D -> L2 is load-bearing, and L1-I
+  eviction is required because a tier-4 body has already been fetched.
+- Calls with argc >= declared params enter JITCode+0xC (m_ref.m_codePtr)
+  directly; short/varargs calls enter the DFG arity stub, which branches to the
+  body.  ExecutableBase+0x1C is the cached arity entrypoint; DirectJITCode+0x14
+  is m_withArityCheck.  The page plants at both JITCode entries.
+
+GLM's JSFunction layout (m_executable@0xC) comes from the 603 tag, not the
+shipped 10.3.3 build.  Report 98 proved +0x14 on this device by executing
+PWNED-EXEC from the code address that walk returned, so +0x14 stays.
+
+Page hardening (served as ?n=45):
+- reject a code address that is not word-aligned (ARM-state entry requires it);
+- magic scan widened to 512 bytes (same page as the 940-byte write);
+- verify the ENTIRE blob (all 235 words) and the 0x4778 halfword through the
+  executable view, not just 3 words;
+- the loader spins at label 7 after the entry returns, so fx() cannot return
+  once the loader starts: J6 unambiguously means the stale body ran, and the
+  retry loop cannot double-install.

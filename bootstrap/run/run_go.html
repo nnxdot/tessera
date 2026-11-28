@@ -30,7 +30,7 @@ window.onerror=function(m,u,l){ mark('ONERROR '+m+' @'+l); return true; };
 </script>
 <script>var CVE7117_NOAUTO=1;</script>
 <script src="cve7117.js?v=9"></script>
-<script src="v0map.js?v=1795847013"></script>
+<script src="v0map.js?v=1795847448"></script>
 <script>
 (function(){
   function fn(addr,go){ var x=addr; if(go) new x(x=function(){}); }
@@ -194,7 +194,7 @@ window.onerror=function(m,u,l){ mark('ONERROR '+m+' @'+l); return true; };
          ' params='+G.rd32((w.exec+8)>>>0)+' arity='+G.H(w.arity||0));
 
     // identification: fx's 0x73737373 magic must appear in its own bytes
-    var cb=G.readBytes((w.code&~1)>>>0, 128);
+    var cb=G.readBytes((w.code&~1)>>>0, 512);
     var magic=0;
     if (cb){
       var hw2=[]; for (var i2=0;i2+1<cb.length;i2+=2) hw2.push(cb[i2]|(cb[i2+1]<<8));
@@ -218,6 +218,7 @@ window.onerror=function(m,u,l){ mark('ONERROR '+m+' @'+l); return true; };
     var codeAddr=(w.code&~1)>>>0;
     if (codeAddr<poolStart || codeAddr>=((poolStart+0x1000000)>>>0)){
       mark('JITREASON bad-code '+G.H(codeAddr)); return false; }
+    if (codeAddr&3){ mark('JITREASON code-not-word-aligned '+G.H(codeAddr)); return false; }
     var off=(codeAddr-poolStart)>>>0;
     var cands=aliasCandidates(jwf, slide);
     var dst=0, mg=0, mv=0;
@@ -261,18 +262,21 @@ window.onerror=function(m,u,l){ mark('ONERROR '+m+' @'+l); return true; };
       } else mark('J3A arity=same');
     }
 
-    // verify through the EXECUTABLE view: the pool side must read back the blob
-    var vb=G.readBytes((codeAddr+4)>>>0, 16);
-    var okv=false, w0=0;
-    if (vb){
+    // verify through the EXECUTABLE view: every word of the blob plus the
+    // 0x4778 halfword must read back before anything is called
+    var vb=G.readBytes((codeAddr+4)>>>0, scw.length*4);
+    var hb=G.readBytes(codeAddr, 2);
+    var bxh=hb?(hb[0]|(hb[1]<<8)):-1, okv=false, w0=0, mism=-1;
+    if (vb && vb.length===scw.length*4 && bxh===0x4778){
       okv=true;
-      for (var i5=0;i5<4;i5++){
+      for (var i5=0;i5<scw.length;i5++){
         var vv=(vb[i5*4]|(vb[i5*4+1]<<8)|(vb[i5*4+2]<<16)|(vb[i5*4+3]<<24))>>>0;
         if (i5===0) w0=vv;
-        if (vv!==(scw[i5]>>>0)) okv=false;
+        if (vv!==(scw[i5]>>>0)){ okv=false; mism=i5; break; }
       }
     }
-    mark('J4V verify '+(okv?'ok':'MISMATCH')+' w0='+G.H(w0)+' want='+G.H(scw[0]>>>0));
+    mark('J4V verify '+(okv?'ok':'MISMATCH@'+mism)+' bx='+G.H(bxh)+
+         ' words='+scw.length+' w0='+G.H(w0)+' want='+G.H(scw[0]>>>0));
     if (!okv){ mark('JITREASON verify-failed'); return false; }
 
     // Cache coherence without a syscall: push the dirty L1-D lines to L2,
@@ -307,7 +311,7 @@ window.onerror=function(m,u,l){ mark('ONERROR '+m+' @'+l); return true; };
     // --- async fetch with a repaint between stages, so the status line
     //     always shows the last thing that happened ---
     var names=['pad.bin'];
-    var dylibName='v0rtex.dylib?v=1795847013';
+    var dylibName='v0rtex.dylib?v=1795847448';
     function getBin(url, cb, eb){
       var x=new XMLHttpRequest(); x.open('GET',url,true); x.responseType='arraybuffer';
       x.onload=function(){ if(x.status!==200){ eb('st '+x.status); return; } cb(new Uint8Array(x.response)); };
