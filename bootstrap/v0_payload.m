@@ -31,6 +31,14 @@ extern char **environ;
 #ifndef TESSERA_JPROBE
 #define TESSERA_JPROBE 1
 #endif
+/* Userland-only IOKit provider-chain probe: needs no tfp0 and no kernel
+   exploit at all.  The WebKit landing loads this dylib; the entry then only
+   walks IOMedia / IOService parents and logs classes and registry
+   properties, so it answers whether LwVM is in the rootfs path and what the
+   registry thinks the write state is, without touching the kernel. */
+#ifndef TESSERA_IOPROBE
+#define TESSERA_IOPROBE 0
+#endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
 mach_port_t g_tfp0 = MACH_PORT_NULL;
@@ -75,6 +83,9 @@ extern kern_return_t IORegistryEntryGetParentEntry(io_object_t entry, const char
    registry accessors are missing here. */
 extern CFTypeRef IORegistryEntryCreateCFProperty(io_object_t entry, CFStringRef key,
                                                  CFAllocatorRef alloc, uint32_t options);
+extern kern_return_t IORegistryEntryCreateCFProperties(io_object_t entry,
+                                                 CFMutableDictionaryRef *properties,
+                                                 CFAllocatorRef alloc, uint32_t options);
 #define TESSERA_CFUTF8 kCFStringEncodingUTF8
 extern int disconnectx(int, uint32_t, uint32_t);
 extern int reboot(int);
@@ -89,6 +100,7 @@ extern int g_untar_fsync_errors;
 extern kptr_t g_v0_self_proc;
 extern int extract_tgz(const char *archive, const char *dst);
 extern kern_return_t mach_vm_read_overwrite(vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t, mach_vm_size_t*);
+extern kern_return_t mach_vm_protect(vm_map_t, mach_vm_address_t, mach_vm_size_t, boolean_t, vm_prot_t);
 extern kern_return_t mach_vm_write(vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
 
 struct item { const char *name; const char *sha256; };
@@ -1407,11 +1419,159 @@ static int tf_fail(int code, const char *phase)
     return code;
 }
 
+#if TESSERA_IOPROBE
+static void tf_cfval(CFTypeRef v, char *out, size_t n)
+{
+    out[0] = 0;
+    if (!v) return;
+    unsigned long tid = CFGetTypeID(v);
+    if (tid == CFStringGetTypeID())
+        CFStringGetCString(v, out, (long)n, TESSERA_CFUTF8);
+    else if (tid == CFBooleanGetTypeID())
+        snprintf(out, n, "%d", CFBooleanGetValue(v) ? 1 : 0);
+    else if (tid == CFNumberGetTypeID()) {
+        long long x = 0;
+        CFNumberGetValue(v, kCFNumberSInt64Type, &x);
+        snprintf(out, n, "0x%llx", x);
+    } else if (tid == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength(v);
+        const UInt8 *p = CFDataGetBytePtr(v);
+        snprintf(out, n, "data[%ld] %02x%02x%02x%02x", (long)len,
+                 len > 0 ? p[0] : 0, len > 1 ? p[1] : 0,
+                 len > 2 ? p[2] : 0, len > 3 ? p[3] : 0);
+    } else
+        snprintf(out, n, "type=%lu", tid);
+}
+
+static void tf_ioprobe_props(io_service_t obj, const char *tag, int depth)
+{
+    char l[300], val[120], keybuf[96];
+    CFMutableDictionaryRef props = 0;
+    kern_return_t kr = IORegistryEntryCreateCFProperties(obj, &props, kCFAllocatorDefault, 0);
+    if (kr != KERN_SUCCESS || !props) {
+        snprintf(l, sizeof l, "ioprobe %s d=%d props kr=0x%x", tag, depth, kr);
+        tf_mlog(l);
+        return;
+    }
+    long n = CFDictionaryGetCount(props);
+    if (n > 0 && n < 200) {
+        const void **keys = malloc((size_t)n * sizeof(void *));
+        const void **vals = malloc((size_t)n * sizeof(void *));
+        if (keys && vals) {
+            CFDictionaryGetKeysAndValues(props, keys, vals);
+            for (long i = 0; i < n; i++) {
+                keybuf[0] = 0;
+                if (CFGetTypeID(keys[i]) == CFStringGetTypeID())
+                    CFStringGetCString((CFStringRef)keys[i], keybuf, sizeof keybuf, TESSERA_CFUTF8);
+                tf_cfval((CFTypeRef)vals[i], val, sizeof val);
+                snprintf(l, sizeof l, "ioprobe %s d=%d prop %s=%s", tag, depth, keybuf, val);
+                tf_mlog(l);
+            }
+        }
+        free(keys); free(vals);
+    } else {
+        snprintf(l, sizeof l, "ioprobe %s d=%d props count=%ld", tag, depth, n);
+        tf_mlog(l);
+    }
+    CFRelease(props);
+}
+
+static void tf_ioprobe_tree(io_service_t start, const char *tag)
+{
+    char l[200], cls[128], nm[128];
+    io_service_t cur = start;
+    for (int d = 0; d < 8 && cur; d++) {
+        memset(cls, 0, sizeof cls);
+        memset(nm, 0, sizeof nm);
+        IOObjectGetClass(cur, cls);
+        IORegistryEntryGetName(cur, nm);
+        snprintf(l, sizeof l, "ioprobe %s d=%d cls='%s' name='%s'", tag, d, cls, nm);
+        tf_mlog(l);
+        tf_ioprobe_props(cur, tag, d);
+        io_service_t par = 0;
+        kern_return_t gr = IORegistryEntryGetParentEntry(cur, "IOService", &par);
+        IOObjectRelease(cur);
+        cur = 0;
+        if (gr != KERN_SUCCESS) break;
+        cur = par;
+    }
+    if (cur) IOObjectRelease(cur);
+}
+
+static void tf_ioprobe_sweep(const char *cls)
+{
+    char l[180];
+    io_iterator_t it = 0;
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMasterPortDefault,
+                           IOServiceMatching(cls), &it);
+    snprintf(l, sizeof l, "ioprobe sweep %s kr=0x%x", cls, kr);
+    tf_mlog(l);
+    if (kr != KERN_SUCCESS) return;
+    io_service_t m;
+    int n = 0;
+    while ((m = IOIteratorNext(it))) {
+        tf_ioprobe_tree(m, cls);
+        IOObjectRelease(m);
+        if (++n >= 8) break;
+    }
+    IOObjectRelease(it);
+    snprintf(l, sizeof l, "ioprobe sweep %s count=%d", cls, n);
+    tf_mlog(l);
+}
+
+static void tf_ioprobe_all(void)
+{
+    char l[200], bsd[64];
+    io_iterator_t it = 0;
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMasterPortDefault,
+                           IOServiceMatching("IOMedia"), &it);
+    snprintf(l, sizeof l, "ioprobe: match kr=0x%x", kr);
+    tf_mlog(l);
+    if (kr != KERN_SUCCESS) return;
+    io_service_t m;
+    while ((m = IOIteratorNext(it))) {
+        bsd[0] = 0;
+        CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, "BSD Name", TESSERA_CFUTF8);
+        if (key) {
+            CFTypeRef v = IORegistryEntryCreateCFProperty(m, key, kCFAllocatorDefault, 0);
+            if (v) {
+                if (CFGetTypeID(v) == CFStringGetTypeID())
+                    CFStringGetCString(v, bsd, sizeof bsd, TESSERA_CFUTF8);
+                CFRelease(v);
+            }
+            CFRelease(key);
+        }
+        snprintf(l, sizeof l, "ioprobe media name='%s'", bsd[0] ? bsd : "?");
+        tf_mlog(l);
+        if (strcmp(bsd, "disk0") == 0 || strcmp(bsd, "disk0s1") == 0 ||
+            strcmp(bsd, "disk0s1s1") == 0 || strcmp(bsd, "disk0s1s2") == 0)
+            tf_ioprobe_tree(m, bsd);
+        IOObjectRelease(m);
+    }
+    IOObjectRelease(it);
+    static const char *classes[] = {
+        "LightweightVolumeManager", "LwVMMedia", "LwVMMediaBSDClient",
+        "IOBlockStorageDriver", "IOFlashStorageDevice", "AppleIOPFMI",
+        "AppleS5L8950XDIO", "IOMediaBSDClient"
+    };
+    for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; i++)
+        tf_ioprobe_sweep(classes[i]);
+}
+#endif
+
 __attribute__((visibility("default")))
 int tessera_run(unsigned char *data, unsigned len)
 {
     tf_mlog("phase entry: begin");
     tf_mark("entry", "pre");
+#if TESSERA_IOPROBE
+    tf_mlog("ioprobe: begin (userland only, no tfp0)");
+    tf_ioprobe_all();
+    tf_mlog("ioprobe: done; holding 20s (reload the page to exit)");
+    tf_mark("ioprobe", "done");
+    sleep(20);
+    while (1) sleep(1);   /* never return into the stale JIT stub */
+#endif
     g_data = data; g_len = len;
     uint32_t kb = 0, mp = 0, hfsmp = 0;
     tf_mark("root", "pre");
@@ -1463,10 +1623,10 @@ int tessera_run(unsigned char *data, unsigned len)
         /* The object the mounted device actually writes through: read the
            IOMediaBSDClient minor slot from the HFS devvp's dev_t.  This is
            the live media, independent of any IOKit enumeration guess. */
-        dev_open_log(tp, hfsmp, kb, "jprobe");
+        dev_open_log(tp, hfsmp, ksj, "jprobe");
         {
             struct tf_dev_open ds;
-            if (dev_open_state(tp, hfsmp, kb, &ds) == 0 && ds.media >= 0x80000000u) {
+            if (dev_open_state(tp, hfsmp, ksj, &ds) == 0 && ds.media >= 0x80000000u) {
                 unsigned char mb[0x120];
                 memset(mb, 0, sizeof mb);
                 if (kread(ds.media, mb, sizeof mb) == (size_t)sizeof mb) {
@@ -1584,6 +1744,7 @@ int tessera_run(unsigned char *data, unsigned len)
                             io_service_t par = 0;
                             kern_return_t gr = IORegistryEntryGetParentEntry(cur, "IOService", &par);
                             IOObjectRelease(cur);
+                            cur = 0;
                             if (gr != KERN_SUCCESS) break;
                             cur = par;
                         }
@@ -1591,6 +1752,19 @@ int tessera_run(unsigned char *data, unsigned len)
                     }
                 }
             }
+        }
+
+        /* GLM: free experiments.  mach_vm_protect on kernel text is a clean
+           kern_return_t in every outcome (no fault path), so it tells us
+           whether a text patch is possible at all without risking a panic.
+           VM_PROT_READ|WRITE|EXEC = 7. */
+        {
+            kern_return_t p1 = mach_vm_protect(tp, (mach_vm_address_t)(ksj + 0x80cca000u),
+                                               0x1000, 0, 7);
+            kern_return_t p2 = mach_vm_protect(tp, (mach_vm_address_t)(ksj + 0x80103000u),
+                                               0x1000, 0, 7);
+            snprintf(l, sizeof l, "protect: prelink=0x%x ktext=0x%x", p1, p2);
+            tf_mlog(l);
         }
 
         /* No kx_call here: on this device the kernel-call trap enters the
@@ -1624,11 +1798,11 @@ int tessera_run(unsigned char *data, unsigned len)
                      shi, slo, ehi, elo, csum, seq);
             tf_mlog(l);
         }
-        tf_mlog("jprobe: file+sync done, rebooting");
+        tf_mlog("jprobe: file+sync done, holding 20s for the log, then rebooting");
         tf_mark("jprobe", "post");
-        tf_mlog("JPROBE done: rebooting");
+        tf_mlog("JPROBE done: holding 20s");
         kx_term();
-        sleep(1);
+        sleep(20);
         reboot(0);
         while (1) sleep(1);
     }

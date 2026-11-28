@@ -8154,3 +8154,55 @@ dump at every level), and probes any LwVM/Volume/Partition ancestor's
 `+0x104` -> volume `+0x20` byte - the flag tested by the LwVM
 `_mapForIO` site - before running the canary. The fix, if LwVM is in the
 chain, is then a one-byte data write, not a text patch.
+
+## 168. Exploit-free IOKit walk: LwVM is the rootfs volume layer
+
+n=70 ran a userland-only build (WebKit landing, then the dylib entry does
+IOKit registry work only; no tfp0, no sock_port, no kernel writes). It
+enumerated all four IOMedia objects and walked the IOService parent chain
+of each, dumping the full property dictionary at every level.
+
+Rootfs leaf:
+
+    IOMedia "System"  BSD Name=disk0s1s1  Writable=0  Open=1
+      Size=0xa5459000  Base=0x6000  Preferred Block Size=0x1000
+      Partition ID=1   UUID=256D1C15-...  Content=Apple_HFS GUID
+      Leaf=1  Whole=0  Removable=0  Ejectable=0  BSD Major=1 Minor=2
+
+Data leaf (control):
+
+    IOMedia "Data"    BSD Name=disk0s1s2  Writable=1  Open=1
+      Size=0x30bba7000 Base=0xa545f000  Partition ID=2
+
+Full provider chain, identical for both leaves:
+
+    IOMedia(System/Data)
+      IOGUIDPartitionScheme   (IOPersonalityPublisher =
+                               com.apple.driver.LightweightVolumeManager)
+      LwVMMedia  BSD Name=disk0s1  Writable=1  Content Hint=
+                 LightweightVolumeManager_Media  Open=1
+      LightweightVolumeManager (IOUserClientClass=LwVMUserClient)
+      IOMedia disk0  Writable=1  Whole=1  Open=1
+      IOBlockStorageDriver
+      IOFlashBlockDevice
+      AppleSwissPPNFTL
+      IOFlashStoragePartition / IOFlashStorageDevice /
+      IOFlashPartitionScheme / AppleIOPFMI
+
+So LwVM is definitively in the rootfs path for this HFS+ 32-bit device
+(io_guid_partition_scheme is published by the LwVM kext).  The only
+registry-layer policy difference between rootfs and /var is the leaf
+IOMedia "Writable": 0 vs 1.  Both leaves are live: Open=1, BSD major/minor
+present, Base/Size match the partition map.
+
+This also settles the earlier contradiction: the IOMedia object dumped in
+n=61 (0x804819c0, Writable property 0 but ivar byte 1, _expansionData NULL)
+was a dead element.  The live media is the one the IOKit walk shows with
+Open=1 and Writable=0; the jprobe dev_open_state (MinorSlot) will name it
+and the next run flips its _isWritable if it reads 0.
+
+Plan from here: flip the live System media's _isWritable (one validated
+byte) and run the journal canary.  If the commit still fails, the
+remaining gate is LwVM's per-volume read-only state consumed by the
+_mapForIO check (obj+0x104 -> volume+0x20), which is the next byte to
+clear - no kernel text patch is required for either.
