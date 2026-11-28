@@ -8059,3 +8059,66 @@ Probe order (device, clean volume):
 3. Only if every bread passes: canary write + journaled commit (journal_flush
    + hfs_flushvolumeheader + hfs_flush). If any bread fails, log and reboot
    with no writes; the volume stays clean.
+
+## 166. The journal commit failure is the IOMedia write-protect, and it is a field
+
+GLM's source resolution, confirmed against the device logs and the sources
+here. The `strategy err 0xd` is `kIOReturnLockedWrite`. The string
+"device is write locked" is not a check site: it is the IOService error-name
+table entry (`xnu-3789.70.16 iokit/Kernel/IOService.cpp:5682`,
+`{kIOReturnLockedWrite, "device is write locked"}`), printed by whoever
+received the error. That is `IOMediaBSDClient`'s strategy path:
+
+    IOMediaBSDClient.cpp:3136  IOLog("%s: %s.\n", minor->name,
+                                     minor->media->stringFromReturn(status));
+
+so the message "disk0s1s1: device is write locked." is the media object
+refusing the write, not the VFS and not the journal code.
+
+The only gate on iOS is the media's `_isWritable`:
+
+    IOStorageFamily-238.0.1 IOMedia.cpp:799-807
+      if (_openLevel == kIOStorageAccessReader) { ... }   // falls through on iOS
+      if (_isWritable == 0) complete(completion, kIOReturnLockedWrite);
+
+`_isWritable` is set once in `IOMedia::init` from
+`IOBlockStorageDriver::recordMediaParameters` ->
+`getProvider()->reportWriteProtection()` (the closed AppleS5L8950XDIO-family
+NAND driver). Consequences:
+
+- It cannot be cleared by reopening the device: era-238 `IOMedia::handleOpen`
+  rejects a writer open when `_isWritable` is false, and mount_common's
+  update path tolerates the failed `d_open(FWRITE)`, which is exactly why the
+  rw remount "succeeded" (`mf 0x0480d008`) while every commit failed.
+- A code patch now is useless: patching reportWriteProtection only affects
+  media created later, i.e. at boot. This is why procyon's stage3 table has
+  no IOStorage/NAND patch: procyon's `mapForIO` patch is APFS
+  `LightweightVolumeManager::_mapForIO` (kernel string `_mapForIO` /
+  "LightweightVolumeManager::_mapForIO", static 0x80cca184), not this lock.
+  Procyon only ever sees the media stack after a boot in which its other
+  patches were already in place.
+- Not screen-lock, passcode or entitlement related: the probe ran with
+  SpringBoard authenticated and the display unlocked, and the lock messages
+  start with the first rootfs write attempt of the boot (8,942 lines from
+  01:29:48), while /var writes (disk0s1s2) work normally.
+
+The field is reachable post-boot with tfp0: enumerate `IOMedia` through
+IOKit, match `BSD Name`, take the kernel object from the service port
+(`ip_kobject`), and write 1 to `_isWritable`. armv7 IOMedia ivar layout
+(IOMedia.h 238.0.1, clang record layout: 64-bit fields are 4-aligned here):
+
+    B+0 expansionData, B+4 _attributes, B+8 _isWhole, B+9 _isWritable,
+    B+12 _mediaBase, B+20 _mediaSize, B+28 _openLevel, B+32 _reserved0320,
+    B+36 _preferredBlockSize        =>  _isWritable = _mediaSize_off - 11
+
+The locator anchors on the object's own `_mediaSize` equal to the IOKit
+"Size" property plus `_mediaBase == 0`, and only writes when the signature is
+unique and the current byte equals the object's "Writable" property. This is
+reversible and dies at reboot.
+
+Build n=61 does this before the canary: read-only dump of both media objects
+(disk0s1s1 and the writable disk0s1s2 as the control), the field write, then
+the same one-file journaled write + fsync + sync as n=60. Success criterion
+is a journal state after sync with flags still 0x200000 (USE_UNMAP only),
+abort 0, and an advanced sequence number; failure is the same
+JOURNAL_INVALID/abort as n=60 and the usual stop-and-reboot rule.

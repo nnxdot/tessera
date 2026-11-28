@@ -57,6 +57,22 @@ extern kern_return_t IOConnectTrap6(mach_port_t connect, uint32_t index,
                                     uintptr_t p1, uintptr_t p2, uintptr_t p3,
                                     uintptr_t p4, uintptr_t p5, uintptr_t p6);
 extern const mach_port_t kIOMasterPortDefault;
+/* IOKit registry + CoreFoundation, declared by hand: this payload links with
+   -undefined dynamic_lookup, so the symbols resolve from the loaded
+   frameworks.  CFString values are built at runtime instead of CFSTR(): the
+   images are JIT-loaded by our own loader, and static __cfstring constants
+   would need __DATA binding we do not perform. */
+typedef mach_port_t io_object_t;
+typedef io_object_t io_iterator_t;
+typedef io_object_t io_service_t;
+extern kern_return_t IOServiceGetMatchingServices(mach_port_t master, void *matching,
+                                                  io_iterator_t *existing);
+extern io_object_t IOIteratorNext(io_iterator_t iterator);
+/* CoreFoundation is already declared by Foundation.framework; only the IOKit
+   registry accessors are missing here. */
+extern CFTypeRef IORegistryEntryCreateCFProperty(io_object_t entry, CFStringRef key,
+                                                 CFAllocatorRef alloc, uint32_t options);
+#define TESSERA_CFUTF8 kCFStringEncodingUTF8
 extern int disconnectx(int, uint32_t, uint32_t);
 extern int reboot(int);
 extern kptr_t v0rtex_kcall(kptr_t,kptr_t,kptr_t,kptr_t,kptr_t,kptr_t,kptr_t,kptr_t);
@@ -714,7 +730,7 @@ static uint32_t shim_call(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2,
    read), log what comes back, then release it delayed-write.  This is the
    exact operation end_transaction performs on journal-area buffers before
    they are written - if it fails here, the journal failure is structural. */
-static void tf_probe_block(mach_port_t tp, uint32_t ks, uint32_t vnode,
+static int tf_probe_block(mach_port_t tp, uint32_t ks, uint32_t vnode,
                            uint32_t blk, uint32_t size, const char *tag)
 {
     char l[240];
@@ -722,7 +738,7 @@ static void tf_probe_block(mach_port_t tp, uint32_t ks, uint32_t vnode,
     uint32_t ctx = kx_call((ks + TF_VFS_CTX_CUR) | 1u, 0, 0, 0, 0, 0, 0, 0);
     if (ctx < 0x80000000u) {
         tf_mlog("probe: no context, skipped");
-        return;
+        return -1;
     }
     kvwrite32(tp, g_shim_out, 0);                       /* bpp slot */
     uint32_t r = shim_call(ks + TF_BUF_META_BREAD, vnode, blk, 0, size,
@@ -732,7 +748,7 @@ static void tf_probe_block(mach_port_t tp, uint32_t ks, uint32_t vnode,
     snprintf(l, sizeof l, "probe %s: vp=0x%x blk=%u size=%u bread=%d bp=0x%x",
              tag, vnode, blk, size, (int)r, bp);
     tf_mlog(l);
-    if (r != 0 || bp < 0x80000000u) return;
+    if (r != 0 || bp < 0x80000000u) return (int)r;
     uint32_t dp = shim_call(ks + TF_BUF_DATAPTR, bp, 0, 0, 0, 0, 0, 0, 0);
     if (dp >= 0x80000000u && kread(dp, hdr, sizeof hdr) == sizeof hdr) {
         uint32_t w0 = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
@@ -752,6 +768,7 @@ static void tf_probe_block(mach_port_t tp, uint32_t ks, uint32_t vnode,
     snprintf(l, sizeof l, "probe %s: bdwrite=%d (release, unchanged content)",
              tag, (int)wr);
     tf_mlog(l);
+    return (int)r;
 }
 
 /* Journal-file probe: find jnl->vnode (J+0x18 / J+0x28, whichever points at
@@ -1432,26 +1449,27 @@ int tessera_run(unsigned char *data, unsigned len)
 
 #if TESSERA_JPROBE
     {
-        char l[300];
+        char l[320];
         struct tf_journal_state js;
+        uint32_t devvp = 0, extents = 0, catalog = 0, alloc = 0, attr = 0, jvp = 0;
+        uint32_t ksj = kslide_of(kb);
         tf_mark("jprobe", "pre");
         tf_read_journal(tp, hfsmp, &js);
         tf_journal_state_log("jprobe", "state", &js);
+        kvread32(tp, hfsmp + 0x34, &devvp);
+        kvread32(tp, hfsmp + 0x38, &extents);
+        kvread32(tp, hfsmp + 0x3c, &catalog);
+        kvread32(tp, hfsmp + 0x40, &alloc);
+        kvread32(tp, hfsmp + 0x44, &attr);
+        kvread32(tp, hfsmp + 0x3c0, &jvp);
         if (js.J >= 0x80000000u) {
             uint32_t aj = 0, ao = 0, af = 0, bj = 0, bo = 0, bf = 0;
-            uint32_t devvp = 0, extents = 0, catalog = 0, alloc = 0, attr = 0, jvp = 0;
             kvread32(tp, js.J + 0x18, &aj);
             kvread32(tp, js.J + 0x1c, &ao);
             kvread32(tp, js.J + 0x28, &af);
             kvread32(tp, js.J + 0x20, &bj);
             kvread32(tp, js.J + 0x24, &bo);
             kvread32(tp, js.J + 0x30, &bf);
-            kvread32(tp, hfsmp + 0x34, &devvp);
-            kvread32(tp, hfsmp + 0x38, &extents);
-            kvread32(tp, hfsmp + 0x3c, &catalog);
-            kvread32(tp, hfsmp + 0x40, &alloc);
-            kvread32(tp, hfsmp + 0x44, &attr);
-            kvread32(tp, hfsmp + 0x3c0, &jvp);
             snprintf(l, sizeof l,
                      "jprobe A(18): jdev=0x%x off=0x%x fsdev=0x%x | B(20): jdev=0x%x off=0x%x fsdev=0x%x | devvp=0x%x jvp=0x%x",
                      aj, ao, af, bj, bo, bf, devvp, jvp);
@@ -1480,8 +1498,181 @@ int tessera_run(unsigned char *data, unsigned len)
                 tf_mlog(l);
             }
         }
+
+        /* Unlock the rootfs media.  The failing write was refused by
+           IOMedia::write (IOStorageFamily-238.0.1 IOMedia.cpp "if
+           (_isWritable == 0) complete(kIOReturnLockedWrite)"), logged by
+           IOMediaBSDClient as "disk0s1s1: device is write locked." with the
+           IOService error-name string.  It is a field on the media object,
+           set once at IOMedia::init from the NAND driver's
+           reportWriteProtection(); a code patch now is useless, a field
+           write is exact.  Layout of the IOMedia ivars (armv7, 4-byte
+           64-bit alignment, from IOMedia.h 238.0.1):
+             B+0 expansionData, B+4 _attributes, B+8 _isWhole,
+             B+9 _isWritable, B+12 _mediaBase, B+20 _mediaSize,
+             B+28 _openLevel, B+32 _reserved0320, B+36 _preferredBlockSize
+           so _isWritable = _mediaSize_off - 11.  Locate B by finding
+           _mediaBase==0 + _mediaSize==the IOKit "Size" property, then
+           verify _isWhole==0, the current _isWritable against the
+           "Writable" property, openLevel<=2, reserved==0. */
+        {
+            CFStringRef kBSD = CFStringCreateWithCString(kCFAllocatorDefault, "BSD Name", TESSERA_CFUTF8);
+            CFStringRef kWR  = CFStringCreateWithCString(kCFAllocatorDefault, "Writable", TESSERA_CFUTF8);
+            CFStringRef kSZ  = CFStringCreateWithCString(kCFAllocatorDefault, "Size",     TESSERA_CFUTF8);
+            io_iterator_t it = 0;
+            kern_return_t mkr = IOServiceGetMatchingServices(kIOMasterPortDefault,
+                                    IOServiceMatching("IOMedia"), &it);
+            snprintf(l, sizeof l, "iomedia: match kr=0x%x keys=%d", mkr,
+                     (kBSD && kWR && kSZ) ? 1 : 0);
+            tf_mlog(l);
+            io_service_t media;
+            int nm = 0, nunlocked = 0;
+            while (mkr == KERN_SUCCESS && nm < 16 && (media = IOIteratorNext(it))) {
+                char bsd[64]; bsd[0] = 0;
+                CFTypeRef bn = IORegistryEntryCreateCFProperty(media, kBSD, kCFAllocatorDefault, 0);
+                if (bn) {
+                    if (CFGetTypeID(bn) == CFStringGetTypeID())
+                        CFStringGetCString(bn, bsd, sizeof bsd, TESSERA_CFUTF8);
+                    CFRelease(bn);
+                }
+                int wr = -1;
+                CFTypeRef wp = IORegistryEntryCreateCFProperty(media, kWR, kCFAllocatorDefault, 0);
+                if (wp) {
+                    if (CFGetTypeID(wp) == CFBooleanGetTypeID())
+                        wr = CFBooleanGetValue(wp) ? 1 : 0;
+                    CFRelease(wp);
+                }
+                unsigned long long msz = 0;
+                int hsz = 0;
+                CFTypeRef sp = IORegistryEntryCreateCFProperty(media, kSZ, kCFAllocatorDefault, 0);
+                if (sp) {
+                    if (CFGetTypeID(sp) == CFNumberGetTypeID())
+                        hsz = CFNumberGetValue((CFNumberRef)sp, kCFNumberSInt64Type, &msz);
+                    CFRelease(sp);
+                }
+                int interesting = (strcmp(bsd, "disk0s1s1") == 0 ||
+                                   strcmp(bsd, "disk0s1s2") == 0);
+                uint32_t mobj = 0;
+                if (interesting) {
+                    uintptr_t portk = find_port(media, task_self_addr());
+                    if (portk >= 0x80000000u)
+                        mobj = (uint32_t)kread_uintptr(portk + 0x48);
+                }
+                snprintf(l, sizeof l,
+                         "iomedia: name=%s wr=%d size=0x%llx hsz=%d h=0x%x obj=0x%x",
+                         bsd[0] ? bsd : "?", wr, msz, hsz, media, mobj);
+                tf_mlog(l);
+                if (interesting && mobj >= 0x80000000u && msz >= 0x1000000ull) {
+                    unsigned char mb[0x120];
+                    memset(mb, 0, sizeof mb);
+                    if (kread(mobj, mb, sizeof mb) != (size_t)sizeof mb) {
+                        tf_mlog("iomedia: object read short");
+                    } else {
+                        uint32_t vt = 0; memcpy(&vt, mb, 4);
+                        snprintf(l, sizeof l, "iomedia %s vtable=0x%x", bsd, vt);
+                        tf_mlog(l);
+                        for (int row = 0; row < 0x120; row += 16) {
+                            snprintf(l, sizeof l,
+                                     "iomedia %s %02x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+                                     bsd, row, mb[row],mb[row+1],mb[row+2],mb[row+3],
+                                     mb[row+4],mb[row+5],mb[row+6],mb[row+7],
+                                     mb[row+8],mb[row+9],mb[row+10],mb[row+11],
+                                     mb[row+12],mb[row+13],mb[row+14],mb[row+15]);
+                            tf_mlog(l);
+                        }
+                        int found = -1, ncand = 0;
+                        for (int off = 20; off + 8 <= 0x120; off += 4) {
+                            unsigned long long v = 0;
+                            memcpy(&v, mb + off, 8);
+                            if (v != msz) continue;
+                            unsigned long long base = 0, pbs = 0;
+                            unsigned int attr = 0, olev = 0, res = 0;
+                            memcpy(&base, mb + off - 8, 8);
+                            memcpy(&attr, mb + off - 16, 4);
+                            memcpy(&olev, mb + off + 8, 4);
+                            memcpy(&res,  mb + off + 12, 4);
+                            memcpy(&pbs,  mb + off + 16, 8);
+                            snprintf(l, sizeof l,
+                                     "iomedia %s cand off=0x%x base=0x%llx attr=0x%x whole=%d wrb=%d open=%u res=%u pbs=0x%llx",
+                                     bsd, off, base, attr, mb[off-12], mb[off-11],
+                                     olev, res, pbs);
+                            tf_mlog(l);
+                            if (base == 0 && mb[off-12] == 0 && (int)mb[off-11] == wr &&
+                                olev <= 2 && res == 0 && pbs >= 512 && pbs <= 0x10000) {
+                                found = off;
+                                ncand++;
+                            }
+                        }
+                        snprintf(l, sizeof l, "iomedia %s: candidates=%d", bsd, ncand);
+                        tf_mlog(l);
+                        if (found > 0 && ncand == 1) {
+                            uint32_t fld = mobj + (uint32_t)found - 11;
+                            snprintf(l, sizeof l, "iomedia %s LOCK field=0x%x before=%d",
+                                     bsd, fld, mb[found-11]);
+                            tf_mlog(l);
+                            if (strcmp(bsd, "disk0s1s1") == 0 && mb[found-11] == 0) {
+                                unsigned char one = 1;
+                                size_t wrr = kwrite((kptr_t)fld, &one, 1);
+                                uint32_t after = 0;
+                                kvread32(tp, fld & ~3u, &after);
+                                snprintf(l, sizeof l,
+                                         "iomedia s1s1 UNLOCK write=%zu dword=0x%08x byte=%d",
+                                         wrr, after, (after >> ((fld & 3) * 8)) & 0xff);
+                                tf_mlog(l);
+                                tf_mark("iomedia", "unlocked");
+                                nunlocked++;
+                            }
+                        } else {
+                            snprintf(l, sizeof l, "iomedia %s: no unique mediaSize signature (%d)", bsd, ncand);
+                            tf_mlog(l);
+                        }
+                    }
+                }
+                IOObjectRelease(media);
+                nm++;
+            }
+            if (it) IOObjectRelease(it);
+            if (kBSD) CFRelease(kBSD);
+            if (kWR)  CFRelease(kWR);
+            if (kSZ)  CFRelease(kSZ);
+            snprintf(l, sizeof l, "iomedia: scanned=%d unlocked=%d", nm, nunlocked);
+            tf_mlog(l);
+        }
+
+        /* No kx_call here: on this device the kernel-call trap enters the
+           function but never returns (kx_init succeeds, the first kx_call
+           hangs - the full build hung in tf_ensure_writer the same way).
+           Trigger the kernel's own HFS journal commit through the normal
+           VFS path instead: create, write, fsync, sync.  This is exactly the
+           path the install uses, and it needs no kernel calls. */
+        unlink("/usr/.tessera-jprobe");
+        int jfd = open("/usr/.tessera-jprobe", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        int jerr = errno;
+        int jwr = -1;
+        if (jfd >= 0) {
+            jwr = (int)write(jfd, "jprobe\n", 7);
+            jerr = errno;
+            fsync(jfd);
+            close(jfd);
+        }
+        snprintf(l, sizeof l, "jprobe file: fd=%d write=%d errno=%d", jfd, jwr, jerr);
+        tf_mlog(l);
+        sync();
+        tf_read_journal(tp, hfsmp, &js);
+        tf_journal_state_log("jprobe", "after-sync", &js);
+        if (js.header >= 0x80000000u) {
+            uint32_t h = js.header, slo = 0, shi = 0, elo = 0, ehi = 0, csum = 0, seq = 0;
+            kvread32(tp, h + 0x08, &slo); kvread32(tp, h + 0x0c, &shi);
+            kvread32(tp, h + 0x10, &elo); kvread32(tp, h + 0x14, &ehi);
+            kvread32(tp, h + 0x24, &csum); kvread32(tp, h + 0x2c, &seq);
+            snprintf(l, sizeof l,
+                     "jprobe jhdr after-sync: start=0x%x%08x end=0x%x%08x csum=0x%x seq=0x%x",
+                     shi, slo, ehi, elo, csum, seq);
+            tf_mlog(l);
+        }
+        tf_mlog("jprobe: file+sync done, rebooting");
         tf_mark("jprobe", "post");
-        tf_mlog("JPROBE dump done: no writes, rebooting");
+        tf_mlog("JPROBE done: rebooting");
         kx_term();
         sleep(1);
         reboot(0);
