@@ -17,6 +17,13 @@
 
 extern char **environ;
 #define TESSERA_ONE_FILE 0
+/* Semi-untether milestone (the build we are validating): session-rw mount,
+   no journal commits, no kexec/writer, no reboot on success.  Every
+   "#if TESSERA_SEMI" below depends on this define; it was lost in a payload
+   rewrite, which silently turned the last runs into the full untether path. */
+#ifndef TESSERA_SEMI
+#define TESSERA_SEMI 1
+#endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
 mach_port_t g_tfp0 = MACH_PORT_NULL;
@@ -1070,15 +1077,22 @@ static int tf_mount_upgrade(mach_port_t tp, uint32_t kb, uint32_t mp,
     uint32_t mf0 = 0, mk0 = 0, mf1 = 0, mk1 = 0, hfsmp = 0, hf = 0;
     if (!mp || kvread32(tp, mp + 0x38, &mf0) != 0 ||
         kvread32(tp, mp + 0x3c, &mk0) != 0) return -1;
-    if (patch_mount(tp, kb) != 0) return -2;
+
+    /* Report 118: never write the mount_patch byte in kernel __TEXT.
+       mach_vm_write to 0x801030e2+1 goes through vm_map_copyout into a
+       read-only text page and panics (the panic names exactly that address).
+       Clearing MNT_ROOTFS (0x4000) in the root mount is an ordinary __DATA
+       write and produces the identical control flow at 0x801030e2: the
+       branch target 0x80103166 never re-tests MNT_ROOTFS. */
+    int had_rootfs = (mf0 & 0x4000u) != 0;
+    if (had_rootfs && kvwrite32(tp, mp + 0x38, mf0 & ~0x4000u) != 0)
+        return -2;
 
     if (mf0 & MNT_RDONLY) {
-        /* Keep MNT_RDONLY and MNT_ROOTFS intact.  mount_common must observe
-           RDONLY so it sets MNTK_WANTRDWR and executes d_open(FREAD|FWRITE),
-           while HFS needs ROOTFS to accept an inconsistent boot volume.  The
-           one temporary change removes only the independent typename-update
-           prohibition; stale WANTRDWR is cleared before mount_common owns it. */
-        if (kvwrite32(tp, mp + 0x3c, mk0 & ~(0x800u | 0x04000000u)) != 0) return -3;
+        /* Keep MNT_RDONLY and the mount-data state intact for mount_common;
+           only drop the independent typename-update prohibition. */
+        if (kvwrite32(tp, mp + 0x3c, mk0 & ~(0x800u | 0x04000000u)) != 0)
+            return -3;
         static char dev[] = "/dev/disk0s1s1";
         static char args[0x1000];
         memset(args, 0, sizeof args);
@@ -1094,7 +1108,22 @@ static int tf_mount_upgrade(mach_port_t tp, uint32_t kb, uint32_t mp,
         snprintf(l, sizeof l, "mount: rc=%d errno=%d mf0=0x%08x mk0=0x%08x",
                  mr, me, mf0, mk0);
         tf_mlog(l);
-        if (mr != 0) return -me;
+        if (mr != 0) {
+            if (had_rootfs) {
+                uint32_t now = 0;
+                if (kvread32(tp, mp + 0x38, &now) == 0)
+                    kvwrite32(tp, mp + 0x38, now | 0x4000u);
+            }
+            return -me;
+        }
+    }
+
+    /* Restore only the ROOTFS bit, preserving whatever MNT_RDONLY state the
+       update left. */
+    if (had_rootfs) {
+        uint32_t now = 0;
+        if (kvread32(tp, mp + 0x38, &now) == 0)
+            kvwrite32(tp, mp + 0x38, now | 0x4000u);
     }
 
     kvread32(tp, mp + 0x38, &mf1);
@@ -1395,13 +1424,23 @@ int tessera_run(unsigned char *data, unsigned len)
     tf_mark("mount", "post");
 
     tf_mark("kexec", "pre");
+    uint32_t ks = kslide_of(kb);
+#if TESSERA_SEMI
+    /* Semi build: tf_mount_upgrade already made the session rw and there are
+       no journal commits, so neither the kexec trap nor the device writer is
+       needed.  kx_init walks task->itk_space->is_table using armv7 offsets
+       that are still unvalidated and faults in memcpy on a wild address
+       (0xe9cd9202); skipping it also leaves g_kx_state=0 so every kx_call
+       returns 0xffffffff and the shim is inert. */
+    tf_mlog("phase kexec: skipped (semi: mount rw, no journal commits)");
+#else
     r = kx_init(tp, kb);
     if (r != 0) return tf_fail(r, "kexec");
-    uint32_t ks = kslide_of(kb);
     r = tf_ensure_writer(tp, hfsmp, ks);
     if (r != 0) return tf_fail(r, "writer-open");
-    tf_mark("kexec", "post");
     tf_mlog("phase mount: rw with writer open");
+#endif
+    tf_mark("kexec", "post");
 
     /* Detach the structurally dead journal for this boot (report 156):
        end_transaction fails blockmapping through the journal-file VNOPs
@@ -1475,6 +1514,15 @@ int tessera_run(unsigned char *data, unsigned len)
     /* Only now replace the two boot-facing links.  A failure before this
        point leaves the stock Wi-Fi firmware loader in place. */
     tf_mark("procyon-links", "pre");
+#if TESSERA_SEMI
+    /* The two boot-facing links are untether-only substitution: they are
+       what procyon's boot chain uses.  A semi session never reboots, and
+       WebContent's sandbox refuses the unlink needed to replace the stock
+       /usr/libexec/wifiFirmwareLoaderLegacy file (extract reported rc=0 but
+       one entry, errno EEXIST, and the phase aborted).  Skip them. */
+    tf_mlog("phase procyon-links: skipped (semi: boot links are untether-only)");
+    tf_mark("procyon-links", "post");
+#else
     ue0 = g_untar_errors; uf0 = g_untar_fsync_errors;
     g_untar_only_boot_links = 1;
     r = extract_tgz(st.procyon, "/");
@@ -1488,6 +1536,7 @@ int tessera_run(unsigned char *data, unsigned len)
     if (r != 0) return tf_fail(r, "procyon-links-commit");
     tf_mark("procyon-links", "post");
     tf_mlog("phase procyon-links: untether boot links committed");
+#endif
 
     tf_mark("bootstrap", "pre");
     ue0 = g_untar_errors; uf0 = g_untar_fsync_errors;
@@ -1568,9 +1617,15 @@ int tessera_run(unsigned char *data, unsigned len)
     tf_mark("activation", "post");
     tf_mlog("phase activation: launchd plist committed");
 
+#if TESSERA_SEMI
+    if (!tf_validate_procyon_data() || access("/usr/bin/apt-get", X_OK) != 0 ||
+        access("/Applications/Breakfast.app/Breakfast", X_OK) != 0)
+        return tf_fail(-26, "final-verify");
+#else
     if (!tf_validate_procyon() || access("/usr/bin/apt-get", X_OK) != 0 ||
         access("/Applications/Breakfast.app/Breakfast", X_OK) != 0)
         return tf_fail(-26, "final-verify");
+#endif
     vh_disk_log("complete");
     journal_log(tp, hfsmp, "complete");
     tf_mark("complete", "post");

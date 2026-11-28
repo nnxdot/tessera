@@ -7974,3 +7974,43 @@ the 16-page hole and panics exactly like report 162.
 Layout check (clang armv7 record layout): kport_t places ip_receiver at 0x44
 and ip_kobject at 0x48, the device-validated real-port offsets; ip_messages
 (kport_t +0x10..0x44) mirrors struct ipc_mqueue, and ktask_t's map is at 0x14.
+
+## 164. Journal-detached rootfs writes corrupt the HFS catalog
+
+The semi build reached the whole chain (landing, tfp0, root creds, rw mount,
+journal detach, canary, procyon-data) and then corrupted the root volume.
+On the next rw mount the kernel panicked in hfs_swap_HFSPlusBTInternalNode:
+
+    panic: "hfs_swap_HFSPlusBTInternalNode: catalog key #12287 offset too big (0x0A52)"
+    Panicked task: pid 197: com.apple.WebKit
+
+This is not an exploit bug. HFS on this volume is journaled; report 156
+could not make journal transactions commit (finish_end_transaction failed
+blockmapping through the journal-file VNOPs), so the payload detached the
+journal (hfsmp->jnl = 0, MNT_JOURNALED cleared) and wrote "unjournaled".
+HFS metadata updates are not atomic without the journal: the canary file
+(/usr/.tessera-canary) and the mount update flushed catalog metadata out of
+order and left the B-tree inconsistent. Device was restored to clean 10.3.3
+afterwards; the seven payload files were re-staged in /var/mobile/Media.
+
+Two safe write paths, both avoiding unjournaled rootfs metadata:
+
+(A) Repair the journal (preferred; keeps the real install).
+    Investigate why the first transaction write fails: hfsmp->jnl flags/
+    aborted/header_buf/cur_tr, the journal vnode's v_data and blockmap, and
+    whether the journal is JOURNAL_INVALID from an earlier failed commit.
+    If commits can be made to work on a clean boot, drop the detach and let
+    tf_commit commit; every rootfs change is then atomic and the existing
+    dpkg/procyon path is safe as designed.
+
+(B) /var-only install (safe fallback, weaker product).
+    Never touch the root volume's metadata: dpkg --instdir/--admindir into a
+    tree on /var (journaled), chroot into it for apt-get/dpkg, run Breakfast
+    from that tree. No rootfs writes means no corruption, but Breakfast is
+    not a SpringBoard app and the result is a chroot environment rather than
+    a system jailbreak.
+
+Recommendation: (A). Next session starts with a journal probe on the clean
+volume (write one file to /, fsync, sync, then read hfsmp->jnl flags and the
+journal vnode state) before any install work, so the failure is measured
+instead of assumed.
