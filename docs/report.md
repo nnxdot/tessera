@@ -8225,3 +8225,43 @@ the live System IOMedia (0x804a9b80) had _isWritable=1 and _openLevel=3, so
 IOMedia::write passes; the refusal is inside LwVM's _mapForIO. The
 [manager+0x104] object was the same for rootfs and /var (0x801ecba0,
 +0x20 = 1), so that field is not the per-volume discriminator either.
+
+## 170. ROOTFS WRITE UNLOCKED: journaled commit succeeds
+
+n=85 is the first run whose journaled rootfs write actually committed. The
+three runtime changes:
+
+1. LwVM per-partition write lock: `manager = LightweightVolumeManager`
+   (found via the IOService chain of `disk0s1s1`), partition count at
+   `manager+0x100`, pointers at `manager+0x104 + i*4`.  partition[0] is the
+   System volume (base `0x6000`), partition[1] the Data volume (base
+   `0xa545f000`).  Clear **one byte** at `partition[System]+0x20`
+   (`LwVMPartition::isWriteProtected`).  `_mapForIO` (0x80cca0dc) returns
+   `0xe00002c4` kIOReturnLockedWrite from this byte.
+
+2. The earlier index-0 gate: `PE_i_can_has_kernel_configuration()` is a
+   getter for the bitfield at `0x80454a68`; on this device it reads
+   `0x00000000`, so `_mapForIO` at 0x80cca16e refuses partition-0 writes
+   before the byte check.  Setting bit 0 (`kPEICanHasAssertions`) with a
+   tfp0 write to that BSS word makes the gate pass.  This is RAM-only and
+   resets on reboot.
+
+3. HFS read-only state: taking `hfsmp` from the root mount struct
+   (`mp+0x8b4`) and clearing `HFS_READ_ONLY` (bit 0 at `hfsmp+0x00`) and
+   `MNT_RDONLY` (bit 0 at `mp+0x38`) lets the VFS/HFS accept the write
+   without calling mount(2).  mount(2) cannot be used: with the LwVM lock
+   cleared its own writes proceed and it does not return inside the
+   exploit's teardown window.
+
+Result (n=85, one 7-byte file + fsync + sync):
+
+    journal before: flags=0x200000 abort=0 start=end=0x75000 seq=0xcc0831
+    journal after:  flags=0x200000 abort=0 start=0x75000 end=0x80000
+                    seq=0xcc0832  async=1
+
+No JOURNAL_INVALID, no abort, transaction space and sequence both advanced.
+This is the first proven journaled write to the rootfs on this device.
+
+Caveat: bit 0 of the PE config word is kPEICanHasAssertions (exceptional
+conditions panic instead of printf) for the session; it resets at reboot.
+The LwVM byte and mount flags also reset at reboot.
