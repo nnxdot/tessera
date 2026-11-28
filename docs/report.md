@@ -8014,3 +8014,48 @@ Recommendation: (A). Next session starts with a journal probe on the clean
 volume (write one file to /, fsync, sync, then read hfsmp->jnl flags and the
 journal vnode state) before any install work, so the failure is measured
 instead of assumed.
+
+## 165. HFS journal: the blockmap failure is on metadata file vnodes
+
+GLM's source-verified answer (hfs-366.70.1 is published at
+apple-oss-distributions/hfs). The journal transaction write does not map
+.journal: jnl->jdev is hfsmp->jvp (the .journal file vnode) and jnl->fsdev is
+hfs_devvp, but finish_end_transaction() blockmaps every *metadata file* buffer
+through its own vnode (catalog, allocation, extents, attributes) with direct
+hfs_vnop_blktooff/hfs_vnop_blockmap calls. blktooff fails only on vp == NULL;
+blockmap fails in MapFileBlockC/SearchExtentFile (offset past ff_blocks, or an
+overflow-extent B-tree read failing while the transaction holds locks - the
+rootfs catalog has more than 8 extents).
+
+Device-side offsets confirmed by the struct layout: hfsmount devvp 0x34,
+extents_vp 0x38, catalog_vp 0x3c, allocation_vp 0x40, attribute_vp 0x44,
+jnl 0x3bc, jvp 0x3c0. The journal struct's pointer offsets are disputed
+(jdev 0x18 vs 0x20); the probe reads both and lets the device decide.
+
+Failure semantics: bad_journal -> abort_transaction marks the modified
+metadata buffers clean and releases them without writing, sets
+JOURNAL_INVALID, and later transactions fail into the unjournaled path. The
+failed transaction itself is safe. The volume is bricked at the *next boot*
+when a stale on-disk journal header causes old transactions to be replayed
+over metadata that was written unjournaled. That is exactly what happened in
+report 164: the semi build detached (hfsmp->jnl = 0, MNT_JOURNALED cleared)
+while the on-disk jhdr was stale, then wrote, then rebooted.
+
+Rules from this:
+- never clear JOURNAL_INVALID/flush_aborted/flushing/writing_header/
+  cur_tr/active_tr/owner/nested_count by hand;
+- if a transaction fails, stop writing and reboot; the abort path is safe;
+- if the detach path is ever used, first FLATTEN the on-disk journal header
+  (start == end at jhdr+0x08/+0x10, recompute the checksum at +0x24) via
+  buf_meta_bread(hfs_devvp, jdev_offset/512, 512) + buf_dataptr + buf_bdwrite,
+  so the next boot's replay is a no-op.
+
+Probe order (device, clean volume):
+1. n=58: read-only dump of journal state, both jdev/fsdev layouts, and the
+   system vnodes. No writes.
+2. Next: kx_init + shim_init, then buf_meta_bread (VA 0x800ed65e) on catalog,
+   allocation, extents and the device vnode at blk 0 / 0x1000. Zero-risk
+   preflight of the exact mapping the commit needs.
+3. Only if every bread passes: canary write + journaled commit (journal_flush
+   + hfs_flushvolumeheader + hfs_flush). If any bread fails, log and reboot
+   with no writes; the volume stays clean.

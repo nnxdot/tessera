@@ -24,6 +24,13 @@ extern char **environ;
 #ifndef TESSERA_SEMI
 #define TESSERA_SEMI 1
 #endif
+/* Journal probe build: keep the journal attached, do one tiny journaled
+   write on the clean volume, log the journal state, reboot.  Proves whether
+   report 156's end_transaction failure is the journal itself or was measured
+   on an already-corrupt volume. */
+#ifndef TESSERA_JPROBE
+#define TESSERA_JPROBE 1
+#endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
 mach_port_t g_tfp0 = MACH_PORT_NULL;
@@ -1229,7 +1236,7 @@ static void tf_journal_state_log(const char *phase, const char *when,
 static int tf_commit(mach_port_t tp, uint32_t hfsmp, uint32_t ks,
                      const char *phase, int flush_header)
 {
-#if TESSERA_SEMI
+#if TESSERA_SEMI && !TESSERA_JPROBE
     /* Nothing is persisted in a semi-untether session: the live buffer cache
        and the AMFI patches are the jailbreak.  Skip all journal work. */
     (void)tp; (void)hfsmp; (void)ks; (void)phase; (void)flush_header;
@@ -1422,6 +1429,65 @@ int tessera_run(unsigned char *data, unsigned len)
     if ((sig & 0xffffu) != 0x482bu || J < 0x80000000u)
         return tf_fail(-7, "hfs-validate");
     tf_mark("mount", "post");
+
+#if TESSERA_JPROBE
+    {
+        char l[300];
+        struct tf_journal_state js;
+        tf_mark("jprobe", "pre");
+        tf_read_journal(tp, hfsmp, &js);
+        tf_journal_state_log("jprobe", "state", &js);
+        if (js.J >= 0x80000000u) {
+            uint32_t aj = 0, ao = 0, af = 0, bj = 0, bo = 0, bf = 0;
+            uint32_t devvp = 0, extents = 0, catalog = 0, alloc = 0, attr = 0, jvp = 0;
+            kvread32(tp, js.J + 0x18, &aj);
+            kvread32(tp, js.J + 0x1c, &ao);
+            kvread32(tp, js.J + 0x28, &af);
+            kvread32(tp, js.J + 0x20, &bj);
+            kvread32(tp, js.J + 0x24, &bo);
+            kvread32(tp, js.J + 0x30, &bf);
+            kvread32(tp, hfsmp + 0x34, &devvp);
+            kvread32(tp, hfsmp + 0x38, &extents);
+            kvread32(tp, hfsmp + 0x3c, &catalog);
+            kvread32(tp, hfsmp + 0x40, &alloc);
+            kvread32(tp, hfsmp + 0x44, &attr);
+            kvread32(tp, hfsmp + 0x3c0, &jvp);
+            snprintf(l, sizeof l,
+                     "jprobe A(18): jdev=0x%x off=0x%x fsdev=0x%x | B(20): jdev=0x%x off=0x%x fsdev=0x%x | devvp=0x%x jvp=0x%x",
+                     aj, ao, af, bj, bo, bf, devvp, jvp);
+            tf_mlog(l);
+            snprintf(l, sizeof l,
+                     "jprobe vnodes: extents=0x%x catalog=0x%x alloc=0x%x attr=0x%x A_match=%d B_match=%d",
+                     extents, catalog, alloc, attr,
+                     (aj == devvp && af == devvp), (bj == devvp && bf == devvp));
+            tf_mlog(l);
+            if (js.header >= 0x80000000u) {
+                uint32_t h = js.header;
+                uint32_t magic = 0, endian = 0, slo = 0, shi = 0, elo = 0, ehi = 0;
+                uint32_t zlo = 0, zhi = 0, blh = 0, csum = 0, jhsz = 0, seq = 0;
+                kvread32(tp, h + 0x00, &magic);
+                kvread32(tp, h + 0x04, &endian);
+                kvread32(tp, h + 0x08, &slo);  kvread32(tp, h + 0x0c, &shi);
+                kvread32(tp, h + 0x10, &elo);  kvread32(tp, h + 0x14, &ehi);
+                kvread32(tp, h + 0x18, &zlo);  kvread32(tp, h + 0x1c, &zhi);
+                kvread32(tp, h + 0x20, &blh);
+                kvread32(tp, h + 0x24, &csum);
+                kvread32(tp, h + 0x28, &jhsz);
+                kvread32(tp, h + 0x2c, &seq);
+                snprintf(l, sizeof l,
+                         "jprobe jhdr: magic=0x%08x endian=0x%08x start=0x%x%08x end=0x%x%08x size=0x%x%08x blh=0x%x csum=0x%x jhsz=0x%x seq=0x%x",
+                         magic, endian, shi, slo, ehi, elo, zhi, zlo, blh, csum, jhsz, seq);
+                tf_mlog(l);
+            }
+        }
+        tf_mark("jprobe", "post");
+        tf_mlog("JPROBE dump done: no writes, rebooting");
+        kx_term();
+        sleep(1);
+        reboot(0);
+        while (1) sleep(1);
+    }
+#endif
 
     tf_mark("kexec", "pre");
     uint32_t ks = kslide_of(kb);
