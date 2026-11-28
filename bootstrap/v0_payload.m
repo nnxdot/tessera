@@ -68,6 +68,9 @@ typedef io_object_t io_service_t;
 extern kern_return_t IOServiceGetMatchingServices(mach_port_t master, void *matching,
                                                   io_iterator_t *existing);
 extern io_object_t IOIteratorNext(io_iterator_t iterator);
+extern kern_return_t IOObjectGetClass(io_object_t object, char *className);
+extern kern_return_t IORegistryEntryGetName(io_object_t entry, char *name);
+extern kern_return_t IORegistryEntryGetParentEntry(io_object_t entry, const char *plane, io_object_t *parent);
 /* CoreFoundation is already declared by Foundation.framework; only the IOKit
    registry accessors are missing here. */
 extern CFTypeRef IORegistryEntryCreateCFProperty(io_object_t entry, CFStringRef key,
@@ -1456,187 +1459,138 @@ int tessera_run(unsigned char *data, unsigned len)
         tf_mark("jprobe", "pre");
         tf_read_journal(tp, hfsmp, &js);
         tf_journal_state_log("jprobe", "state", &js);
-        kvread32(tp, hfsmp + 0x34, &devvp);
-        kvread32(tp, hfsmp + 0x38, &extents);
-        kvread32(tp, hfsmp + 0x3c, &catalog);
-        kvread32(tp, hfsmp + 0x40, &alloc);
-        kvread32(tp, hfsmp + 0x44, &attr);
-        kvread32(tp, hfsmp + 0x3c0, &jvp);
-        if (js.J >= 0x80000000u) {
-            uint32_t aj = 0, ao = 0, af = 0, bj = 0, bo = 0, bf = 0;
-            kvread32(tp, js.J + 0x18, &aj);
-            kvread32(tp, js.J + 0x1c, &ao);
-            kvread32(tp, js.J + 0x28, &af);
-            kvread32(tp, js.J + 0x20, &bj);
-            kvread32(tp, js.J + 0x24, &bo);
-            kvread32(tp, js.J + 0x30, &bf);
-            snprintf(l, sizeof l,
-                     "jprobe A(18): jdev=0x%x off=0x%x fsdev=0x%x | B(20): jdev=0x%x off=0x%x fsdev=0x%x | devvp=0x%x jvp=0x%x",
-                     aj, ao, af, bj, bo, bf, devvp, jvp);
-            tf_mlog(l);
-            snprintf(l, sizeof l,
-                     "jprobe vnodes: extents=0x%x catalog=0x%x alloc=0x%x attr=0x%x A_match=%d B_match=%d",
-                     extents, catalog, alloc, attr,
-                     (aj == devvp && af == devvp), (bj == devvp && bf == devvp));
-            tf_mlog(l);
-            if (js.header >= 0x80000000u) {
-                uint32_t h = js.header;
-                uint32_t magic = 0, endian = 0, slo = 0, shi = 0, elo = 0, ehi = 0;
-                uint32_t zlo = 0, zhi = 0, blh = 0, csum = 0, jhsz = 0, seq = 0;
-                kvread32(tp, h + 0x00, &magic);
-                kvread32(tp, h + 0x04, &endian);
-                kvread32(tp, h + 0x08, &slo);  kvread32(tp, h + 0x0c, &shi);
-                kvread32(tp, h + 0x10, &elo);  kvread32(tp, h + 0x14, &ehi);
-                kvread32(tp, h + 0x18, &zlo);  kvread32(tp, h + 0x1c, &zhi);
-                kvread32(tp, h + 0x20, &blh);
-                kvread32(tp, h + 0x24, &csum);
-                kvread32(tp, h + 0x28, &jhsz);
-                kvread32(tp, h + 0x2c, &seq);
-                snprintf(l, sizeof l,
-                         "jprobe jhdr: magic=0x%08x endian=0x%08x start=0x%x%08x end=0x%x%08x size=0x%x%08x blh=0x%x csum=0x%x jhsz=0x%x seq=0x%x",
-                         magic, endian, shi, slo, ehi, elo, zhi, zlo, blh, csum, jhsz, seq);
-                tf_mlog(l);
-            }
-        }
 
-        /* Unlock the rootfs media.  The failing write was refused by
-           IOMedia::write (IOStorageFamily-238.0.1 IOMedia.cpp "if
-           (_isWritable == 0) complete(kIOReturnLockedWrite)"), logged by
-           IOMediaBSDClient as "disk0s1s1: device is write locked." with the
-           IOService error-name string.  It is a field on the media object,
-           set once at IOMedia::init from the NAND driver's
-           reportWriteProtection(); a code patch now is useless, a field
-           write is exact.  Layout of the IOMedia ivars (armv7, 4-byte
-           64-bit alignment, from IOMedia.h 238.0.1):
-             B+0 expansionData, B+4 _attributes, B+8 _isWhole,
-             B+9 _isWritable, B+12 _mediaBase, B+20 _mediaSize,
-             B+28 _openLevel, B+32 _reserved0320, B+36 _preferredBlockSize
-           so _isWritable = _mediaSize_off - 11.  Locate B by finding
-           _mediaBase==0 + _mediaSize==the IOKit "Size" property, then
-           verify _isWhole==0, the current _isWritable against the
-           "Writable" property, openLevel<=2, reserved==0. */
+        /* The object the mounted device actually writes through: read the
+           IOMediaBSDClient minor slot from the HFS devvp's dev_t.  This is
+           the live media, independent of any IOKit enumeration guess. */
+        dev_open_log(tp, hfsmp, kb, "jprobe");
         {
-            CFStringRef kBSD = CFStringCreateWithCString(kCFAllocatorDefault, "BSD Name", TESSERA_CFUTF8);
-            CFStringRef kWR  = CFStringCreateWithCString(kCFAllocatorDefault, "Writable", TESSERA_CFUTF8);
-            CFStringRef kSZ  = CFStringCreateWithCString(kCFAllocatorDefault, "Size",     TESSERA_CFUTF8);
-            io_iterator_t it = 0;
-            kern_return_t mkr = IOServiceGetMatchingServices(kIOMasterPortDefault,
-                                    IOServiceMatching("IOMedia"), &it);
-            snprintf(l, sizeof l, "iomedia: match kr=0x%x keys=%d", mkr,
-                     (kBSD && kWR && kSZ) ? 1 : 0);
-            tf_mlog(l);
-            io_service_t media;
-            int nm = 0, nunlocked = 0;
-            while (mkr == KERN_SUCCESS && nm < 16 && (media = IOIteratorNext(it))) {
-                char bsd[64]; bsd[0] = 0;
-                CFTypeRef bn = IORegistryEntryCreateCFProperty(media, kBSD, kCFAllocatorDefault, 0);
-                if (bn) {
-                    if (CFGetTypeID(bn) == CFStringGetTypeID())
-                        CFStringGetCString(bn, bsd, sizeof bsd, TESSERA_CFUTF8);
-                    CFRelease(bn);
+            struct tf_dev_open ds;
+            if (dev_open_state(tp, hfsmp, kb, &ds) == 0 && ds.media >= 0x80000000u) {
+                unsigned char mb[0x120];
+                memset(mb, 0, sizeof mb);
+                if (kread(ds.media, mb, sizeof mb) == (size_t)sizeof mb) {
+                    uint32_t vt = 0, xp = 0, sl = 0, sh = 0;
+                    memcpy(&vt, mb, 4);
+                    memcpy(&xp, mb + 0x54, 4);
+                    memcpy(&sl, mb + 0x68, 4);
+                    memcpy(&sh, mb + 0x6c, 4);
+                    snprintf(l, sizeof l,
+                             "live media: p=0x%x vt=0x%08x exp=0x%08x sz=0x%08x%08x mw=%u level=0x%x",
+                             ds.media, vt, xp, sh, sl, ds.media_writable, ds.media_level);
+                    tf_mlog(l);
+                    for (int row = 0; row < 0x120; row += 16) {
+                        snprintf(l, sizeof l,
+                                 "live media %02x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+                                 row, mb[row],mb[row+1],mb[row+2],mb[row+3],
+                                 mb[row+4],mb[row+5],mb[row+6],mb[row+7],
+                                 mb[row+8],mb[row+9],mb[row+10],mb[row+11],
+                                 mb[row+12],mb[row+13],mb[row+14],mb[row+15]);
+                        tf_mlog(l);
+                    }
+                } else tf_mlog("live media: read short");
+                if (ds.media_writable == 0) {
+                    unsigned char one = 1;
+                    size_t wr = kwrite((kptr_t)(ds.media + 0x5d), &one, 1);
+                    uint32_t now = 0;
+                    kvread32(tp, ds.media + 0x5c, &now);
+                    snprintf(l, sizeof l, "live media UNLOCK write=%zu dword=0x%08x b=%u",
+                             wr, now, (now >> 8) & 0xffu);
+                    tf_mlog(l);
+                    tf_mark("live-media", "unlocked");
                 }
-                int wr = -1;
-                CFTypeRef wp = IORegistryEntryCreateCFProperty(media, kWR, kCFAllocatorDefault, 0);
-                if (wp) {
-                    if (CFGetTypeID(wp) == CFBooleanGetTypeID())
-                        wr = CFBooleanGetValue(wp) ? 1 : 0;
-                    CFRelease(wp);
-                }
-                unsigned long long msz = 0;
-                int hsz = 0;
-                CFTypeRef sp = IORegistryEntryCreateCFProperty(media, kSZ, kCFAllocatorDefault, 0);
-                if (sp) {
-                    if (CFGetTypeID(sp) == CFNumberGetTypeID())
-                        hsz = CFNumberGetValue((CFNumberRef)sp, kCFNumberSInt64Type, &msz);
-                    CFRelease(sp);
-                }
-                int interesting = (strcmp(bsd, "disk0s1s1") == 0 ||
-                                   strcmp(bsd, "disk0s1s2") == 0);
-                uint32_t mobj = 0;
-                if (interesting) {
-                    uintptr_t portk = find_port(media, task_self_addr());
-                    if (portk >= 0x80000000u)
-                        mobj = (uint32_t)kread_uintptr(portk + 0x48);
-                }
-                snprintf(l, sizeof l,
-                         "iomedia: name=%s wr=%d size=0x%llx hsz=%d h=0x%x obj=0x%x",
-                         bsd[0] ? bsd : "?", wr, msz, hsz, media, mobj);
-                tf_mlog(l);
-                if (interesting && mobj >= 0x80000000u && msz >= 0x1000000ull) {
-                    unsigned char mb[0x120];
-                    memset(mb, 0, sizeof mb);
-                    if (kread(mobj, mb, sizeof mb) != (size_t)sizeof mb) {
-                        tf_mlog("iomedia: object read short");
+
+                /* Identity + provider chain of the LIVE media.  LwVMMedia /
+                   LightweightVolumeManager would put the LwVM filter in the
+                   rootfs path; plain IOMedia would rule it out.  Every level
+                   is dumped so a per-volume 0/1 policy byte can be located
+                   and contrasted with the writable /var chain later. */
+                {
+                    io_iterator_t it = 0;
+                    io_service_t svc = 0;
+                    if (IOServiceGetMatchingServices(kIOMasterPortDefault,
+                            IOServiceMatching("IOMedia"), &it) == KERN_SUCCESS) {
+                        io_service_t m;
+                        while ((m = IOIteratorNext(it))) {
+                            uintptr_t pk = find_port(m, task_self_addr());
+                            if (pk >= 0x80000000u &&
+                                (uint32_t)kread_uintptr(pk + 0x48) == ds.media) {
+                                svc = m;        /* keep the reference */
+                                break;
+                            }
+                            IOObjectRelease(m);
+                        }
+                        IOObjectRelease(it);
+                    }
+                    if (!svc) {
+                        tf_mlog("chain: live media has no service handle");
                     } else {
-                        uint32_t vt = 0; memcpy(&vt, mb, 4);
-                        snprintf(l, sizeof l, "iomedia %s vtable=0x%x", bsd, vt);
-                        tf_mlog(l);
-                        for (int row = 0; row < 0x120; row += 16) {
-                            snprintf(l, sizeof l,
-                                     "iomedia %s %02x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
-                                     bsd, row, mb[row],mb[row+1],mb[row+2],mb[row+3],
-                                     mb[row+4],mb[row+5],mb[row+6],mb[row+7],
-                                     mb[row+8],mb[row+9],mb[row+10],mb[row+11],
-                                     mb[row+12],mb[row+13],mb[row+14],mb[row+15]);
+                        io_service_t cur = svc;
+                        for (int d = 0; d < 6 && cur; d++) {
+                            char cls[128], nm[128];
+                            memset(cls, 0, sizeof cls);
+                            memset(nm, 0, sizeof nm);
+                            IOObjectGetClass(cur, cls);
+                            IORegistryEntryGetName(cur, nm);
+                            uint32_t obj = 0;
+                            uintptr_t pk = find_port(cur, task_self_addr());
+                            if (pk >= 0x80000000u)
+                                obj = (uint32_t)kread_uintptr(pk + 0x48);
+                            snprintf(l, sizeof l, "chain %d: cls='%s' name='%s' h=0x%x obj=0x%x",
+                                     d, cls, nm, cur, obj);
                             tf_mlog(l);
-                        }
-                        int found = -1, ncand = 0;
-                        for (int off = 20; off + 8 <= 0x120; off += 4) {
-                            unsigned long long v = 0;
-                            memcpy(&v, mb + off, 8);
-                            if (v != msz) continue;
-                            unsigned long long base = 0, pbs = 0;
-                            unsigned int attr = 0, olev = 0, res = 0;
-                            memcpy(&base, mb + off - 8, 8);
-                            memcpy(&attr, mb + off - 16, 4);
-                            memcpy(&olev, mb + off + 8, 4);
-                            memcpy(&res,  mb + off + 12, 4);
-                            memcpy(&pbs,  mb + off + 16, 8);
-                            snprintf(l, sizeof l,
-                                     "iomedia %s cand off=0x%x base=0x%llx attr=0x%x whole=%d wrb=%d open=%u res=%u pbs=0x%llx",
-                                     bsd, off, base, attr, mb[off-12], mb[off-11],
-                                     olev, res, pbs);
-                            tf_mlog(l);
-                            if (base == 0 && mb[off-12] == 0 && (int)mb[off-11] == wr &&
-                                olev <= 2 && res == 0 && pbs >= 512 && pbs <= 0x10000) {
-                                found = off;
-                                ncand++;
+                            if (obj >= 0x80000000u) {
+                                unsigned char cb[0x100];
+                                memset(cb, 0, sizeof cb);
+                                if (kread(obj, cb, sizeof cb) == (size_t)sizeof cb) {
+                                    for (int row = 0; row < 0x100; row += 16) {
+                                        snprintf(l, sizeof l,
+                                                 "chain %d %02x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+                                                 d, row, cb[row],cb[row+1],cb[row+2],cb[row+3],
+                                                 cb[row+4],cb[row+5],cb[row+6],cb[row+7],
+                                                 cb[row+8],cb[row+9],cb[row+10],cb[row+11],
+                                                 cb[row+12],cb[row+13],cb[row+14],cb[row+15]);
+                                        tf_mlog(l);
+                                    }
+                                } else tf_mlog("chain: object read short");
+                                if (strstr(cls, "Volume") || strstr(cls, "LwVM") ||
+                                    strstr(cls, "Partition")) {
+                                    uint32_t vo = 0;
+                                    if (kvread32(tp, obj + 0x104, &vo) == 0 &&
+                                        vo >= 0x80000000u) {
+                                        unsigned char vb[0x80];
+                                        memset(vb, 0, sizeof vb);
+                                        if (kread(vo, vb, sizeof vb) == (size_t)sizeof vb) {
+                                            snprintf(l, sizeof l,
+                                                     "chain %d +104 vol=0x%x vt=0x%08x b20=%u",
+                                                     d, vo, *(uint32_t *)vb, vb[0x20]);
+                                            tf_mlog(l);
+                                            for (int row = 0; row < 0x80; row += 16) {
+                                                snprintf(l, sizeof l,
+                                                         "vol %d %02x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+                                                         d, row, vb[row],vb[row+1],vb[row+2],vb[row+3],
+                                                         vb[row+4],vb[row+5],vb[row+6],vb[row+7],
+                                                         vb[row+8],vb[row+9],vb[row+10],vb[row+11],
+                                                         vb[row+12],vb[row+13],vb[row+14],vb[row+15]);
+                                                tf_mlog(l);
+                                            }
+                                        }
+                                    } else {
+                                        snprintf(l, sizeof l, "chain %d +104 unreadable", d);
+                                        tf_mlog(l);
+                                    }
+                                }
                             }
+                            io_service_t par = 0;
+                            kern_return_t gr = IORegistryEntryGetParentEntry(cur, "IOService", &par);
+                            IOObjectRelease(cur);
+                            if (gr != KERN_SUCCESS) break;
+                            cur = par;
                         }
-                        snprintf(l, sizeof l, "iomedia %s: candidates=%d", bsd, ncand);
-                        tf_mlog(l);
-                        if (found > 0 && ncand == 1) {
-                            uint32_t fld = mobj + (uint32_t)found - 11;
-                            snprintf(l, sizeof l, "iomedia %s LOCK field=0x%x before=%d",
-                                     bsd, fld, mb[found-11]);
-                            tf_mlog(l);
-                            if (strcmp(bsd, "disk0s1s1") == 0 && mb[found-11] == 0) {
-                                unsigned char one = 1;
-                                size_t wrr = kwrite((kptr_t)fld, &one, 1);
-                                uint32_t after = 0;
-                                kvread32(tp, fld & ~3u, &after);
-                                snprintf(l, sizeof l,
-                                         "iomedia s1s1 UNLOCK write=%zu dword=0x%08x byte=%d",
-                                         wrr, after, (after >> ((fld & 3) * 8)) & 0xff);
-                                tf_mlog(l);
-                                tf_mark("iomedia", "unlocked");
-                                nunlocked++;
-                            }
-                        } else {
-                            snprintf(l, sizeof l, "iomedia %s: no unique mediaSize signature (%d)", bsd, ncand);
-                            tf_mlog(l);
-                        }
+                        if (cur) IOObjectRelease(cur);
                     }
                 }
-                IOObjectRelease(media);
-                nm++;
             }
-            if (it) IOObjectRelease(it);
-            if (kBSD) CFRelease(kBSD);
-            if (kWR)  CFRelease(kWR);
-            if (kSZ)  CFRelease(kSZ);
-            snprintf(l, sizeof l, "iomedia: scanned=%d unlocked=%d", nm, nunlocked);
-            tf_mlog(l);
         }
 
         /* No kx_call here: on this device the kernel-call trap enters the

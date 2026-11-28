@@ -8122,3 +8122,35 @@ the same one-file journaled write + fsync + sync as n=60. Success criterion
 is a journal state after sync with flags still 0x200000 (USE_UNMAP only),
 abort 0, and an advanced sequence number; failure is the same
 JOURNAL_INVALID/abort as n=60 and the usual stop-and-reboot rule.
+
+## 167. Kernel __PRELINK_TEXT is read-only: the LwVM patch must be a data write
+
+n=62 applied procyon's P_MAPFORIO (0x80cca184) patch through tfp0
+`mach_vm_write` before the canary. It panicked immediately:
+
+    panic: kernel abort type 4: fault_type=0x3, fault_addr=0xa12ca188
+    Kernel slide 0x20600000, kernel text base 0xa0601000
+    fault_addr - slide = 0x80cca188 = P_MAPFORIO + 4
+    pc = 0xa0607ea8 (kernel copyout/copy path)
+
+So the write faulted on the prelinked text page itself: `mach_vm_write`
+through tfp0 cannot write kernel text (RO page), exactly the report-118
+failure mode, now confirmed for a __PRELINK_TEXT address (not only base
+kernel __TEXT). Any future text patch needs a real alias: `mach_vm_protect`
+first (unproven here), a page-table AP-bit change, or a data-only fix.
+
+The same run's state (n=61 data) also confirmed the mount upgrade's
+mechanism: mount_common's SECURE_KERNEL test at 0x801030e2 is
+`if (vp->v_flag & VROOT && vp->v_mount->mnt_flag & MNT_ROOTFS)` then
+`if (!(flags & MNT_RDONLY)) EPERM`; procyon's mount_patch turns the
+`beq` at 0x801030e2 into a branch that skips the EPERM path. Our
+MNT_ROOTFS clear is equivalent for the update call.
+
+Because a panic cuts the syslog stream, the n=62 `dev_open_state` /
+live-media dumps were lost. n=63 therefore drops the text patch entirely:
+it logs the live minor's media pointer/`_isWritable`/class, walks the
+IOService parent chain of the live media (class, name, object, 0x100-byte
+dump at every level), and probes any LwVM/Volume/Partition ancestor's
+`+0x104` -> volume `+0x20` byte - the flag tested by the LwVM
+`_mapForIO` site - before running the canary. The fix, if LwVM is in the
+chain, is then a one-byte data write, not a text patch.
