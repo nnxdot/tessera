@@ -7892,3 +7892,37 @@ Page hardening (served as ?n=45):
 - the loader spins at label 7 after the entry returns, so fx() cannot return
   once the loader starts: J6 unambiguously means the stale body ran, and the
   retry loop cannot double-install.
+
+## 162. Why the sock_port spray never landed: the pipe buffer is 64 KB
+
+Device run (n=45, semi build, JIT landing proven): the payload ran, sock_port
+started, and after 74 seconds it logged
+
+    [*] second pipe buffer: 0xcce0a000
+    [-] spraying failed!
+    TESS ABORT phase=root-tfp0 code=-1 errno=1 (reboot 0)
+
+with no free_via_uaf error, i.e. the 10000-iteration reclaim loop ran to
+exhaustion and the WebContent process was still alive (the watchdog theory is
+wrong for this run). The panic ~100 s later gives the cause:
+
+    panic(cpu 1 caller 0x8b68e233):
+      "vm_map_delete(0xcbae3660,0x80310000,0x80320000): no map entry at 0x80310000"
+    Kernel slide: 0x0b600000   Kernel text base: 0x8b601000
+    Panicked task: pid 214: com.apple.WebKit
+
+0x80310000 is the first pipe's buffer pointer and the deleted range is 0x10000,
+so the pipe buffer is a BIG_PIPE_SIZE (64 KB) allocation. xnu-3789 pipe.h has
+struct pipe starting with struct pipebuf {cnt,in,out,size,buffer}, buffer at
++0x10, so the offset was right and the address was the real buffer.
+
+The armv7 path wrote 0x8000 into the pipe, but XNU still allocated 0x10000.
+The spray allocated pipebuf_size/sizeof(uintptr_t) = 0x2000 OOL port pointers =
+0x8000 bytes, so it could never reclaim the 0x10000 block. The panic is the
+deferred double free: free_via_uaf removed the 64 KB mapping, then process exit
+ran pipe_free -> kmem_free on the same range.
+
+Fix (outprod30): pipebuf_size = 0x10000 on both arches (spray = 0x4000 ports =
+0x10000 bytes), the setup buffer is malloc'ed instead of static BSS (image
+shrinks 0x24000 -> 0x1c000), and the pipe setup write/read returns plus the
+pipebuf size/cnt/in/out fields are logged.
