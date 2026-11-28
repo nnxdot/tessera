@@ -14,6 +14,7 @@
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <dirent.h>
+#include <spawn.h>
 #import "v0rtex.h"
 #import "offsets.h"
 
@@ -66,7 +67,22 @@ extern char **environ;
 #define TESSERA_READCHECK 0
 #endif
 #ifndef TESSERA_STATECHECK
-#define TESSERA_STATECHECK 1
+#define TESSERA_STATECHECK 0
+#endif
+#ifndef TESSERA_EXECCHECK
+#define TESSERA_EXECCHECK 0
+#endif
+#ifndef TESSERA_EXEC2
+#define TESSERA_EXEC2 0
+#endif
+#ifndef TESSERA_BOOTSTRAP
+#define TESSERA_BOOTSTRAP 0
+#endif
+#ifndef TESSERA_BOOTSTRAP2
+#define TESSERA_BOOTSTRAP2 0
+#endif
+#ifndef TESSERA_BOOTSTRAP3
+#define TESSERA_BOOTSTRAP3 1
 #endif
 static int kvread32(task_t, kptr_t, uint32_t *);
 static int kvwrite32(task_t, kptr_t, uint32_t);
@@ -1869,6 +1885,56 @@ static void tf_lwvm_fix(uint32_t tp)
 #endif
 
 __attribute__((visibility("default")))
+static void tf_logtail(const char *tag, const char *path, long want)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { char m[200]; snprintf(m, sizeof m, "%s: log %s missing errno=%d", tag, path, errno); tf_mlog(m); return; }
+    off_t sz = lseek(fd, 0, SEEK_END);
+    off_t off = (sz > want) ? sz - want : 0;
+    lseek(fd, off, SEEK_SET);
+    char b[4200];
+    ssize_t rn = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (rn < 0) rn = 0;
+    b[rn] = 0;
+    for (ssize_t i = 0; i < rn; i++) if (b[i] == '\n' || b[i] == '\r') b[i] = ' ';
+    char m[4400];
+    snprintf(m, sizeof m, "%s: tail %.4000s", tag, b);
+    tf_mlog(m);
+}
+
+static int tf_run(char *const argv[], const char *logpath, int *exitcode)
+{
+    *exitcode = -1;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (logpath) {
+        posix_spawn_file_actions_addopen(&fa, 1, logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        posix_spawn_file_actions_addopen(&fa, 2, logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
+    static char *envp[] = {
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME=/var/root",
+        "TMPDIR=/tmp",
+        "DEBIAN_FRONTEND=noninteractive",
+        NULL
+    };
+    pid_t pid = 0;
+    int pr = posix_spawn(&pid, argv[0], &fa, NULL, argv, envp);
+    posix_spawn_file_actions_destroy(&fa);
+    if (pr != 0) return -pr;
+    int ws = 0, wr = -1, spins = 0;
+    while (spins < 1200) {
+        wr = waitpid(pid, &ws, WNOHANG);
+        if (wr == pid || (wr < 0 && errno != EINTR)) break;
+        usleep(100000); spins++;
+    }
+    if (wr != pid) { kill(pid, SIGKILL); return -1000 - spins; }
+    if (WIFEXITED(ws)) { *exitcode = WEXITSTATUS(ws); return 0; }
+    if (WIFSIGNALED(ws)) { *exitcode = -WTERMSIG(ws); return 1; }
+    return 2;
+}
+
 int tessera_run(unsigned char *data, unsigned len)
 {
     tf_netlog_raw("boot-entry");
@@ -1899,6 +1965,372 @@ int tessera_run(unsigned char *data, unsigned len)
 #if TESSERA_NOMOUNT
     g_netlog_on = 1;
     tf_mlog("nomount: netlog on early (no mount call)");
+#endif
+#if TESSERA_BOOTSTRAP3
+    g_netlog_on = 1;
+    {
+        char l[400];
+        const char *lg = "/var/root/tessera_dpkg.log";
+        int ec = -1, r;
+        char *a1[] = { "/usr/bin/dpkg", "-i",
+            "/var/mobile/Media/debs/com.breakfast.app.deb", NULL };
+        r = tf_run(a1, lg, &ec);
+        snprintf(l, sizeof l, "b3: dpkg -i breakfast r=%d exit=%d", r, ec);
+        tf_mlog(l);
+        {
+            const char *keys[] = { "/usr/libexec/breakfast/breakfast-helper",
+                                   "/etc/apt/sources.list.d/breakfast.list",
+                                   "/Applications/Breakfast.app/Info.plist",
+                                   "/usr/libexec/wifiFirmwareLoaderLegacy_orig",
+                                   "/etc/racoon/stage2",
+                                   "/var/db/com.apple.xpc.launchd/disabled.plist",
+                                   "/var/db/com.apple.xpc.launchd/disabled_orig.plist",
+                                   "/bin/launchctl" };
+            for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+                struct stat stt;
+                int ok = lstat(keys[i], &stt) == 0;
+                snprintf(l, sizeof l, "b3: %s %s size=%ld mode=%o", keys[i], ok ? "yes" : "NO",
+                         ok ? (long)stt.st_size : -1L, ok ? (unsigned)(stt.st_mode & 07777) : 0u);
+                tf_mlog(l);
+            }
+            char lb[512]; ssize_t n = readlink("/usr/libexec/wifiFirmwareLoaderLegacy", lb, sizeof lb - 1);
+            if (n < 0) n = 0; lb[n] = 0;
+            snprintf(l, sizeof l, "b3: loader link -> %s", lb);
+            tf_mlog(l);
+            n = readlink("/etc/racoon/racoon.conf", lb, sizeof lb - 1);
+            if (n < 0) n = 0; lb[n] = 0;
+            snprintf(l, sizeof l, "b3: racoon.conf link -> %s", lb);
+            tf_mlog(l);
+        }
+        {
+            char *a2[] = { "/usr/bin/dpkg-query", "-s", "com.breakfast.app", NULL };
+            r = tf_run(a2, lg, &ec);
+            snprintf(l, sizeof l, "b3: dpkg-query breakfast r=%d exit=%d", r, ec);
+            tf_mlog(l);
+        }
+        tf_logtail("b3", lg, 1600);
+        tf_mlog("b3: done; holding");
+    }
+    sleep(10);
+    while (1) sleep(1);
+#endif
+#if TESSERA_BOOTSTRAP2
+    g_netlog_on = 1;
+    {
+        char l[400];
+        const char *lg = "/var/root/tessera_dpkg.log";
+        /* dpkg's iOS build requires launchctl on PATH; stub it so the
+           dependency check passes. It is never relied on for real work. */
+        {
+            int fd = open("/bin/launchctl", O_CREAT | O_WRONLY | O_TRUNC, 0755);
+            int e1 = errno;
+            ssize_t w = -1;
+            if (fd >= 0) { w = write(fd, "#!/bin/sh\nexit 0\n", 17); fsync(fd); close(fd); }
+            chmod("/bin/launchctl", 0755);
+            struct stat stt;
+            int ok = stat("/bin/launchctl", &stt) == 0;
+            snprintf(l, sizeof l, "b2: stub fd=%d errno=%d write=%ld ok=%d mode=%o", fd, e1, (long)w,
+                     ok, ok ? (unsigned)(stt.st_mode & 07777) : 0u);
+            tf_mlog(l);
+        }
+        {
+            const char *keys[] = { "/usr/bin/dpkg", "/bin/sh", "/bin/bash", "/var/lib/dpkg/status" };
+            for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+                struct stat stt;
+                snprintf(l, sizeof l, "b2: %s %d size=%ld", keys[i], stat(keys[i], &stt) == 0,
+                         stat(keys[i], &stt) == 0 ? (long)stt.st_size : -1L);
+                tf_mlog(l);
+            }
+        }
+        int ec = -1, r;
+        char *a1[] = { "/usr/bin/dpkg", "-i",
+            "/var/mobile/Media/debs/gnupg_1.4.8-4_iphoneos-arm.deb",
+            "/var/mobile/Media/debs/berkeleydb_4.6.21-5_iphoneos-arm.deb", NULL };
+        r = tf_run(a1, lg, &ec);
+        snprintf(l, sizeof l, "b2: dpkg -i A r=%d exit=%d", r, ec);
+        tf_mlog(l);
+        if (r == 0 && ec == 0) {
+            char *a2[] = { "/usr/bin/dpkg", "-i",
+                "/var/mobile/Media/debs/apt7-lib_0.7.25.3-14_iphoneos-arm.deb",
+                "/var/mobile/Media/debs/apt7-key_0.7.25.3-3_iphoneos-arm.deb",
+                "/var/mobile/Media/debs/apt7_0.7.25.3-9_iphoneos-arm.deb", NULL };
+            r = tf_run(a2, lg, &ec);
+            snprintf(l, sizeof l, "b2: dpkg -i B r=%d exit=%d", r, ec);
+            tf_mlog(l);
+            if (r == 0 && ec == 0) {
+                char *a3[] = { "/usr/bin/apt-get", "--version", NULL };
+                r = tf_run(a3, lg, &ec);
+                snprintf(l, sizeof l, "b2: apt-get --version r=%d exit=%d", r, ec);
+                tf_mlog(l);
+                if (r == 0 && ec == 0) {
+                    char *a4[] = { "/usr/bin/dpkg", "-i",
+                        "/var/mobile/Media/debs/com.breakfast.app.deb", NULL };
+                    r = tf_run(a4, lg, &ec);
+                    snprintf(l, sizeof l, "b2: dpkg -i breakfast r=%d exit=%d", r, ec);
+                    tf_mlog(l);
+                }
+            }
+        }
+        char *a5[] = { "/usr/bin/dpkg", "--audit", NULL };
+        r = tf_run(a5, lg, &ec);
+        snprintf(l, sizeof l, "b2: dpkg --audit r=%d exit=%d", r, ec);
+        tf_mlog(l);
+        {
+            const char *keys[] = { "/usr/libexec/breakfast/breakfast-helper",
+                                   "/etc/apt/sources.list.d/breakfast.list",
+                                   "/Applications/Breakfast.app",
+                                   "/usr/bin/apt-get", "/usr/bin/apt" };
+            for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+                struct stat stt;
+                int ok = stat(keys[i], &stt) == 0;
+                snprintf(l, sizeof l, "b2: %s %s size=%ld mode=%o", keys[i], ok ? "yes" : "NO",
+                         ok ? (long)stt.st_size : -1L, ok ? (unsigned)(stt.st_mode & 07777) : 0u);
+                tf_mlog(l);
+            }
+        }
+        tf_logtail("b2", lg, 3600);
+        tf_mlog("b2: done; holding");
+    }
+    sleep(10);
+    while (1) sleep(1);
+#endif
+#if TESSERA_BOOTSTRAP
+    g_netlog_on = 1;
+    {
+        char l[400], hx[65];
+        uint32_t ks = kslide_of(kb);
+        uint32_t pe = 0, m0 = 0, am = 0, cs = 0;
+        kvread32(tp, ks + 0x803fe20cu, &pe);
+        kread32(tp, kb, 0x80cca184u, &m0);
+        kread32(tp, kb, 0x807ea040u, &am);
+        kread32(tp, kb, P_CSOPS, &cs);
+        snprintf(l, sizeof l, "bootst: uid=%u pe=%u map=%08x amfi=%08x csops=%08x",
+                 (unsigned)getuid(), pe, m0, am, cs);
+        tf_mlog(l);
+        /* 1. rootfs write probe */
+        {
+            int fd = open("/.tessera_probe", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            int e1 = errno;
+            ssize_t w = (fd >= 0) ? write(fd, "tessera", 7) : -1;
+            int e2 = errno;
+            if (fd >= 0) { fsync(fd); close(fd); }
+            snprintf(l, sizeof l, "bootst: probe fd=%d errno=%d write=%ld errno2=%d",
+                     fd, e1, (long)w, e2);
+            tf_mlog(l);
+            if (fd >= 0) unlink("/.tessera_probe");
+        }
+        /* 2. stage0 image */
+        {
+            const char *sp = "/var/mobile/Media/stage0.tar";
+            struct stat stt;
+            int ok = stat(sp, &stt) == 0;
+            snprintf(l, sizeof l, "bootst: stage0 %s %s size=%ld", sp, ok ? "yes" : "NO",
+                     ok ? (long)stt.st_size : -1L);
+            tf_mlog(l);
+            int hr = tf_sha256_path(sp, hx);
+            snprintf(l, sizeof l, "bootst: stage0 sha %s", hr == 0 ? hx : "-");
+            tf_mlog(l);
+        }
+        /* 3. extract to / */
+        {
+            int ue0 = g_untar_errors, uf0 = g_untar_fsync_errors;
+            g_untar_skip_danger = 0;
+            g_untar_skip_var = 0;
+            g_untar_skip_boot_links = 1;
+            g_untar_only_boot_links = 0;
+            g_untar_only_danger = 0;
+            int r = extract_tgz("/var/mobile/Media/stage0.tar", "");
+            g_untar_skip_boot_links = 0;
+            snprintf(l, sizeof l, "bootst: extract rc=%d errs=%d fsync=%d",
+                     r, g_untar_errors - ue0, g_untar_fsync_errors - uf0);
+            tf_mlog(l);
+        }
+        /* 4. verify key files */
+        {
+            const char *keys[] = { "/usr/bin/dpkg", "/bin/bash", "/bin/sh", "/bin/tar",
+                                   "/var/lib/dpkg/status", "/usr/lib/libncurses.5.dylib" };
+            for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+                struct stat stt;
+                int ok = stat(keys[i], &stt) == 0;
+                snprintf(l, sizeof l, "bootst: %s %s size=%ld mode=%o", keys[i], ok ? "yes" : "NO",
+                         ok ? (long)stt.st_size : -1L, ok ? (unsigned)(stt.st_mode & 07777) : 0u);
+                tf_mlog(l);
+            }
+        }
+        /* 5. dpkg --version */
+        {
+            const char *lg = "/var/root/tessera_dpkg.log";
+            int ec = -1;
+            char *a1[] = { "/usr/bin/dpkg", "--version", NULL };
+            int r = tf_run(a1, lg, &ec);
+            snprintf(l, sizeof l, "bootst: dpkg --version r=%d exit=%d", r, ec);
+            tf_mlog(l);
+            if (r == 0 && ec == 0) {
+                char *a2[] = { "/usr/bin/dpkg", "-i",
+                    "/var/mobile/Media/debs/gnupg_1.4.8-4_iphoneos-arm.deb",
+                    "/var/mobile/Media/debs/berkeleydb_4.6.21-5_iphoneos-arm.deb", NULL };
+                r = tf_run(a2, lg, &ec);
+                snprintf(l, sizeof l, "bootst: dpkg -i A r=%d exit=%d", r, ec);
+                tf_mlog(l);
+                char *a3[] = { "/usr/bin/dpkg", "-i",
+                    "/var/mobile/Media/debs/apt7-lib_0.7.25.3-14_iphoneos-arm.deb",
+                    "/var/mobile/Media/debs/apt7-key_0.7.25.3-3_iphoneos-arm.deb",
+                    "/var/mobile/Media/debs/apt7_0.7.25.3-9_iphoneos-arm.deb", NULL };
+                r = tf_run(a3, lg, &ec);
+                snprintf(l, sizeof l, "bootst: dpkg -i B r=%d exit=%d", r, ec);
+                tf_mlog(l);
+                char *a4[] = { "/usr/bin/dpkg", "--audit", NULL };
+                r = tf_run(a4, lg, &ec);
+                snprintf(l, sizeof l, "bootst: dpkg --audit r=%d exit=%d", r, ec);
+                tf_mlog(l);
+                char *a5[] = { "/usr/bin/apt-get", "--version", NULL };
+                r = tf_run(a5, lg, &ec);
+                snprintf(l, sizeof l, "bootst: apt-get --version r=%d exit=%d", r, ec);
+                tf_mlog(l);
+            }
+            {
+                int fd = open(lg, O_RDONLY);
+                if (fd >= 0) {
+                    char b[1500]; ssize_t rn = read(fd, b, sizeof b - 1);
+                    close(fd);
+                    if (rn < 0) rn = 0;
+                    b[rn] = 0;
+                    for (ssize_t i = 0; i < rn; i++) if (b[i] == '\n' || b[i] == '\r') b[i] = ' ';
+                    snprintf(l, sizeof l, "bootst: log %.1200s", b);
+                    tf_mlog(l);
+                }
+            }
+        }
+        tf_mlog("bootst: done; holding");
+    }
+    sleep(10);
+    while (1) sleep(1);
+#endif
+#if TESSERA_EXEC2
+    g_netlog_on = 1;
+    {
+        char l[700];
+        uint32_t ks = kslide_of(kb);
+        uint32_t pe = 0, m0 = 0, m4 = 0, am = 0, cs = 0;
+        kvread32(tp, ks + 0x803fe20cu, &pe);
+        kread32(tp, kb, 0x80cca184u, &m0);
+        kread32(tp, kb, 0x80cca188u, &m4);
+        kread32(tp, kb, 0x807ea040u, &am);
+        kread32(tp, kb, P_CSOPS, &cs);
+        snprintf(l, sizeof l, "exec2: uid=%u pe=%u map=%08x %08x amfi=%08x csops=%08x",
+                 (unsigned)getuid(), pe, m0, m4, am, cs);
+        tf_mlog(l);
+        const char *dirs[] = { "/bin", "/usr/bin", "/usr/sbin", "/usr/libexec" };
+        for (unsigned i = 0; i < 4; i++) {
+            DIR *d = opendir(dirs[i]);
+            if (!d) {
+                snprintf(l, sizeof l, "exec2: dir %s NO errno=%d", dirs[i], errno);
+                tf_mlog(l);
+                continue;
+            }
+            char buf[430]; buf[0] = 0;
+            struct dirent *de; int n = 0;
+            while ((de = readdir(d)) != NULL && n < 300) {
+                if (de->d_name[0] == '.') continue;
+                size_t bl = strlen(buf), nl = strlen(de->d_name);
+                if (bl + nl + 2 >= sizeof buf) { strcat(buf, ",..."); break; }
+                if (bl) strcat(buf, ",");
+                strcat(buf, de->d_name);
+                n++;
+            }
+            closedir(d);
+            snprintf(l, sizeof l, "exec2: dir %s n=%d %.430s", dirs[i], n, buf);
+            tf_mlog(l);
+        }
+        const char *tgt = "/usr/libexec/wifiFirmwareLoaderLegacy_orig";
+        struct stat stt;
+        int ok = stat(tgt, &stt) == 0;
+        snprintf(l, sizeof l, "exec2: target %s %s size=%ld mode=%o", tgt, ok ? "yes" : "NO",
+                 ok ? (long)stt.st_size : -1L, ok ? (unsigned)(stt.st_mode & 07777) : 0u);
+        tf_mlog(l);
+        if (ok) {
+            char *argv[2]; argv[0] = (char *)tgt; argv[1] = NULL;
+            pid_t pid = 0;
+            int pr = posix_spawn(&pid, tgt, NULL, NULL, argv, environ);
+            snprintf(l, sizeof l, "exec2: spawn pr=%d errno=%d pid=%d", pr, errno, (int)pid);
+            tf_mlog(l);
+            if (pr == 0 && pid > 0) {
+                int ws = 0, wr = -1, spins = 0;
+                while (spins < 100) {
+                    wr = waitpid(pid, &ws, WNOHANG);
+                    if (wr == pid || (wr < 0 && errno != EINTR)) break;
+                    usleep(100000); spins++;
+                }
+                snprintf(l, sizeof l, "exec2: wait wr=%d ws=0x%x exited=%d code=%d sig=%d spins=%d",
+                         wr, (unsigned)ws, WIFEXITED(ws),
+                         WIFEXITED(ws) ? WEXITSTATUS(ws) : -1,
+                         WIFSIGNALED(ws) ? WTERMSIG(ws) : 0, spins);
+                tf_mlog(l);
+            }
+        }
+        tf_mlog("exec2: done; holding");
+    }
+    sleep(8);
+    while (1) sleep(1);
+#endif
+#if TESSERA_EXECCHECK
+    g_netlog_on = 1;
+    {
+        char l[400];
+        uint32_t ks = kslide_of(kb);
+        uint32_t pe = 0, m0 = 0, m4 = 0, am = 0, cfg = 0, cs = 0, lv = 0;
+        kvread32(tp, ks + 0x803fe20cu, &pe);
+        kread32(tp, kb, 0x80cca184u, &m0);
+        kread32(tp, kb, 0x80cca188u, &m4);
+        kread32(tp, kb, 0x807ea040u, &am);
+        kvread32(tp, ks + 0x80454a68u, &cfg);
+        kread32(tp, kb, P_CSOPS, &cs);
+        kread32(tp, kb, P_CS_REQUIRE_LV, &lv);
+        snprintf(l, sizeof l, "exec: pe=%u map=%08x %08x amfi=%08x csops=%08x lv=%08x peic=%08x uid=%u",
+                 pe, m0, m4, am, cs, lv, cfg, (unsigned)getuid());
+        tf_mlog(l);
+        const char *tools[] = {
+            "/bin/launchctl", "/usr/bin/launchctl", "/bin/killall", "/usr/bin/killall",
+            "/usr/bin/dpkg", "/bin/bash", "/usr/bin/tar", "/usr/bin/apt-get",
+            "/usr/bin/procyon", "/var/root/procyon/stage3.bin", "/etc/racoon/stage2",
+            "/usr/libexec/substrate", "/usr/libexec/sshd-keygen-wrapper",
+        };
+        const char *spawn_path = NULL;
+        for (unsigned i = 0; i < sizeof tools / sizeof tools[0]; i++) {
+            struct stat stt;
+            int ok = stat(tools[i], &stt) == 0;
+            snprintf(l, sizeof l, "exec: %s %s size=%ld mode=%o", tools[i],
+                     ok ? "yes" : "NO", ok ? (long)stt.st_size : -1L,
+                     ok ? (unsigned)(stt.st_mode & 07777) : 0u);
+            tf_mlog(l);
+            if (ok && !spawn_path &&
+                (strcmp(tools[i], "/bin/launchctl") == 0 || strcmp(tools[i], "/usr/bin/launchctl") == 0))
+                spawn_path = tools[i];
+        }
+        if (!spawn_path) spawn_path = "/bin/launchctl";
+        {
+            char *argv[2]; argv[0] = (char *)spawn_path; argv[1] = NULL;
+            pid_t pid = 0;
+            int pr = posix_spawn(&pid, spawn_path, NULL, NULL, argv, environ);
+            snprintf(l, sizeof l, "exec: spawn %s pr=%d errno=%d pid=%d", spawn_path, pr, errno, (int)pid);
+            tf_mlog(l);
+            if (pr == 0 && pid > 0) {
+                int ws = 0, wr = -1, spins = 0;
+                while (spins < 50) {
+                    wr = waitpid(pid, &ws, WNOHANG);
+                    if (wr == pid || (wr < 0 && errno != EINTR)) break;
+                    usleep(100000); spins++;
+                }
+                snprintf(l, sizeof l, "exec: wait wr=%d ws=0x%x exited=%d code=%d sig=%d spins=%d",
+                         wr, (unsigned)ws, WIFEXITED(ws), WIFEXITED(ws) ? WEXITSTATUS(ws) : -1,
+                         WIFSIGNALED(ws) ? WTERMSIG(ws) : 0, spins);
+                tf_mlog(l);
+            }
+        }
+        tf_mlog("exec: done; holding");
+    }
+    sleep(5);
+    while (1) sleep(1);
 #endif
 #if TESSERA_STATECHECK
     g_netlog_on = 1;

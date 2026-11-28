@@ -8321,3 +8321,54 @@ stock launchd job list kept SpringBoard/backboardd enabled.
 Next: read-only statecheck to confirm the kernel is patched from the
 untether (not our payload): proc_enforce at 0x803fe20c, mapForIO words,
 mount patch, AMFI sites, PEIC, and /var/root/procyon/logs/*.
+
+## 173. Exec gate proven; stage0 + APT installed from WebContent
+
+Statecheck (n=92) confirmed the untether's own kernel patches in RAM:
+proc_enforce 0x803fe20c = 0; mapForIO site 0x80cca184 now
+`00 20 00 bf 00 bf 00` (movs r0,#0 + NOPs) where the file has
+`db f8 04 01 90 f8 20 00`; AMFI site 0x807ea040 now `bf00 bf00`
+where the file has `11 f0 00 7f 09 d1`; csops site NOP'd; uid=0.
+
+Exec tests (n=93/94):
+- `/bin` contains only df, ps; `/usr/bin` 11 tools; no shell, no dpkg,
+  no tar, no launchctl, no killall. The first spawn returned pr=2
+  (ENOENT) because the target did not exist, not because of policy.
+- Spawning the stock loader produced
+  `pr=0 pid=201`, `wait wr=201 ws=0x0 exited=1 code=0 sig=0`.
+  A signed stock binary execs from WebContent as root with the
+  untether's MAC/AMFI/CS patches in place.
+
+stage0 bootstrap (n=95/96/97): pushed stage0.tar (11,510,784 bytes,
+sha256 77c94f1b...), extracted to / with the in-process ustar
+extractor: `extract rc=0 errs=0 fsync=0`, then /usr/bin/dpkg 245648,
+/bin/bash 567632, /bin/sh, /bin/tar, /var/lib/dpkg/status 4710.
+Rootfs write probe: fd=15, write=7 -> the untether's boot mount is rw.
+
+First dpkg -i stopped with "dpkg: warning: 'launchctl' not found in
+PATH or not executable" - iOS dpkg checks for launchctl even though it
+only needs /bin/sh. Fix: 17-byte `/bin/launchctl` stub (`#!/bin/sh` +
+`exit 0`, 0755). It satisfies the check and keeps load_daemons() a
+no-op, because /usr/bin/killall is still absent (no respring).
+
+Result: `dpkg -i gnupg berkeleydb` exit 0; `dpkg -i apt7-lib apt7-key
+apt7` exit 0; `apt-get --version` exit 0; `dpkg --audit` exit 0.
+gnupg_1.4.8-4 was the one missing dependency (sha256 9ead71f6...).
+
+## 174. Breakfast installed; untether layout verified intact
+
+`dpkg -i com.breakfast.app.deb` exit 0; dpkg-query:
+`Status: install ok installed`, Version 1.1.0.
+/usr/libexec/breakfast/breakfast-helper 53872 mode 4755;
+/etc/apt/sources.list.d/breakfast.list 33 bytes; Breakfast.app present.
+
+Untether layout after all writes:
+loader -> /usr/sbin/racoon, _orig 39888 0755,
+racoon.conf -> /var/root/procyon/stage1/part1.conf,
+/etc/racoon/stage2 524288 0777, disabled.plist 331,
+disabled_orig.plist 331 (both stock; mode 0400 through the namecache
+swap at boot).
+
+Remaining: acceptance reboot, then check that the untether still
+brings SpringBoard up with stage0/Breakfast present, and that
+load_daemons() running /bin/bash now (it exists) is harmless.
