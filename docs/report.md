@@ -8206,3 +8206,22 @@ byte) and run the journal canary.  If the commit still fails, the
 remaining gate is LwVM's per-volume read-only state consumed by the
 _mapForIO check (obj+0x104 -> volume+0x20), which is the next byte to
 clear - no kernel text patch is required for either.
+
+## 169. mach_vm_protect cannot make kernel text writable
+
+n=76 called, immediately after tfp0 and before any other work:
+
+    mach_vm_protect(tfp0, slide + 0x80cca000, 0x1000, 0, 7)   -> 0x2
+    mach_vm_protect(tfp0, slide + 0x80103000, 0x1000, 0, 7)   -> 0x2
+
+0x2 is KERN_PROTECTION_FAILURE, so the kernel-map entries' max
+protection does not include WRITE for either the prelinked kext text or the
+base-kernel text. Combined with the report-167 fault (mach_vm_write to
+0x80cca188 panics), text patching through tfp0 is definitively closed on
+this kernel. Any fix must be a data write.
+
+The same run also confirmed the live media's ivar: in the n=75 chain probe
+the live System IOMedia (0x804a9b80) had _isWritable=1 and _openLevel=3, so
+IOMedia::write passes; the refusal is inside LwVM's _mapForIO. The
+[manager+0x104] object was the same for rootfs and /var (0x801ecba0,
++0x20 = 1), so that field is not the per-volume discriminator either.
