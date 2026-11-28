@@ -8498,3 +8498,32 @@ seven deb: keys).
 BLOCKED: /tmp/tessera/bootstrap/.token does not exist, and the cached
 wrangler OAuth token expired 2026-11-28T02:49 (API 403). Nothing has
 been uploaded yet.
+
+## 180. Deployed to tessera.nnx.fyi
+
+Token supplied through T3's private secret card (file delivery, never
+printed), then bootstrap/worker/deploy-kv-api.sh uploaded 12 keys to KV
+namespaces 3dd08a1dff5a4d0685ffefd34e868121 (account
+18e66a7b4c9d97a38b3948d89ab0ab6f). Every PUT returned HTTP 200 and
+success=true:
+
+  file:run.html      9,958 B   file:v0map.js   7,889 B
+  file:v0rtex.dylib  113,160 B file:__stage0.tar 11,510,784 B
+  file:__procyon.tar 6,267,392 B
+  deb: apt7-lib, apt7-key, berkeleydb, apt7,
+       com.breakfast.app_1.1.0, gnupg_1.4.8-4, uikittools_1.1.12
+
+Verified over the public host:
+- https://tessera.nnx.fyi/run.html serves the multi-file page with the
+  nine-name fetch list;
+- /v0rtex.dylib 113,160 B, sha256 735dab7b... = local build;
+- /__stage0.tar 11,510,784 B, sha256 77c94f1b... = payload constant;
+- /__procyon.tar 6,267,392 B, sha256 ba35eafc... = payload constant.
+
+Not yet run end-to-end from the site (needs one phone run). Note for
+that run: the page holds stage0 + procyon + debs (~19 MB) in JS memory
+before the exploit, which is the heavy part on an iPhone 5 WebContent.
+The install itself is idempotent on an already-provisioned device:
+stage0 is skipped (dpkg present), the same debs are no-ops, uicache
+re-registers, and the untether layout is re-verified then the phone
+reboots.
