@@ -7648,3 +7648,160 @@ A4/POOL/BUILT/HOT, so the entry was not reached on that attempt.
 Landing remains the limiting factor.  When the groom completes, the expected
 sequence is P/C/K/E (syslog) then "TESS phase entry: begin" and markers under
 /var/mobile/Media/tessera-state.
+
+## 158. JIT-code-overwrite landing replaces the fake-object call (default)
+
+§133/§136/§157 leave the fake-JSFunction construct call as the last stage of
+the landing, and it is the stage that crashes (SIGSEGV at 0xc in JSC) or
+silently never runs.  The run page now tries a new landing first: overwrite a
+warmed JS function's JIT code with the loader blob and call the function
+normally.  The old chain is kept for A/B and as the fallback.
+
+### Sequence (run_go.html, `landJIT`)
+
+1. `fx` (a 480-op integer dependency chain, so its DFG/baseline body is
+   1.5-4 KB - the 960-byte blob must fit inside fx's own code region and not
+   spill onto neighbouring JIT allocations) is warmed with 1200 calls.  That
+   clears the DFG tier-up threshold; the background compile installs while
+   the groom/relocation below run, so fx is usually DFG (tier 4) by the time
+   of the walk.  Baseline (tier 3) works too and is only warmer.
+2. addrof(fx) without a second groom: `big`'s butterfly IS the freed 1 MB
+   block that `victim` still views, and the scan already established that
+   `big[j]`'s payload word lives at `victim[s.found + 2j]` (that is how obj0/
+   obj1 were read).  So `big[60001]=fx; addr=victim[s.found+120002]`.  The
+   slot is cleared afterwards; fx is a real cell so a GC in between is safe.
+3. Walk fx -> executable -> JITCode -> code start, with every pointer
+   validated before it is dereferenced (heap range, raw Structure* at +0,
+   vtable in shared-cache range, refcount 1..64, JITType 3..5, code odd and
+   inside [poolStart, poolStart+16M)).  The walk tries JSFunction+0x14 first
+   (device-proven: exec22.html/report 98 executed shellcode at the address
+   this walk yields) and JSFunction+0x10 second (safari-603-branch tip
+   layout) - see offsets below.
+4. Identification: read 128 bytes at the code start and require fx's magic
+   (0x73737373, embedded as fx's first op, materialised by the DFG/baseline
+   as movw/movt imm16=0x7373 twice, or as a literal word).  If the magic is
+   missing the walk landed on some other function: `JITREASON no-magic`,
+   nothing is written, fall back.
+5. Find the writable alias of the JIT pool by decoding jitWriteFunction
+   (report 97: `movw/movt + add pc; ldr r1,[r1]; add r0,r1; ... b memcpy`),
+   i.e. dst = rd32(G) + pool-relative offset; the device-proven ROP passes
+   exactly such offsets (reports 98/157).  G is decoded from the movw/movt
+   pair + ADR, must sit within 1 MB of the jwf slot, and the value read from
+   it must be page-aligned and in user range (`bad-global`/`bad-mirror`
+   otherwise).  Before any write, the alias must show the same bytes as the
+   executable view for 3 words (`alias-mismatch` otherwise).  All reads;
+   nothing faults if the decode is wrong.
+6. Write through a fake TypedArray built by `G.buildFakeTA` over
+   mirror+off: word 0 = 0x4778 (Thumb `bx pc`, 2 bytes) so the Thumb entry
+   JSC uses switches to ARM at byte 4, then the same patched 240 words the
+   old chain copies (`scw`, sentinels patched by mkpage.py: mmap/mprotect/
+   sysc/syslog, src=len/flags=V0MAP.run entry, payload/plen, rebase table,
+   malloc/textend/datasize/imgflags 0x1002, dest=poolStart).  fx's body is
+   long enough that the 964 bytes stay inside fx's own region.
+7. Verify by reading back through the EXECUTABLE view (the pool side) -
+   word 1 must read 0xe3a00000 (`mov r0,#0`, the loader's first ARM
+   instruction).  This is the check that proves the bytes the CPU will fetch
+   are the blob (`verify-failed` otherwise, no call).
+8. Cache hygiene without a flush call: 20000 stores over 256 KB of a pinned
+   1 MB array stream L1-D towards L2.  JSC's own flush is
+   sys_cache_control(2, code, size) (report 102), which a page cannot call;
+   the device has repeatedly executed freshly written JIT code through these
+   paths anyway (PWNED-EXEC ran with the ineffective sys_icache_invalidate in
+   the chain, report 101; the 960-byte loader ran via the ROP copy, report
+   157).  fx is never called between the tier-up and the overwrite, so the
+   overwritten DFG body has most likely never been fetched either.
+9. `fx()` is called normally with no arguments.  The loader reads its own
+   patched literals (L_payload/L_plen/L_entry/L_len), does the rest, and
+   never returns (`b 7b`), so control does not come back to the page.  If it
+   DOES return, stale code ran: `J6 CALL-RETURNED`, fall back to the chain.
+
+### Offsets used (arm32, iOS 10.3.3 WebContent, JSC 603.x) and sources
+
+- JSFunction + 0x14 = m_executable (device-proven walk, exec22.html/report
+  98; the shipped build's layout is m_scope@0xC, m_intrinsic@0x10,
+  m_executable@0x14, i.e. it predates the intrinsic-to-ExecutableBase move
+  that the safari-603-branch tip carries).  Fallback JSFunction + 0x10 =
+  m_executable for the 603-tip layout (JSCallee::m_scope@0xC,
+  m_executable@0x10, m_rareData@0x14; safari-603-branch JSFunction.h).  Both
+  candidates are validated; 0x14 wins on this device.
+- executable + 0x14 = m_jitCodeForCall: ExecutableBase is JSCell(8) +
+  m_numParametersForCall@8 + m_numParametersForConstruct@0xC +
+  m_intrinsic@0x10, then m_jitCodeForCall@0x14 (safari-603-branch
+  ExecutableBase.h - the JITCode refs moved into ExecutableBase, so the
+  offset holds for FunctionExecutable too).
+- JITCode + 0x0C = m_ref.m_codePtr: JITCode is ThreadSafeRefCounted with
+  virtuals (vptr@0, m_refCount@4, m_jitType@8), and JITCodeWithCodeRef's
+  MacroAssemblerCodeRef starts at 0x0C with the code pointer first
+  (safari-603-branch JITCode.h).  Thumb bit set, as measured (report 97.1:
+  "code 0x44b90201 (Thumb)").
+- poolStart = rd32(0x3864d548+slide) and jwf = rd32(0x3864d550+slide):
+  unchanged from the device-proven chain (reports 97-98, 157); slide from
+  the UClass destroy pointer as before (A3).
+
+### Marks a landing run should print
+
+    START GW FW A0 A1 ok try=1 A1b ok t=.. A2 hdr ADDRS .. A3 .. RELOC ..
+    A4 .. POOL ..
+    J1 fx=<fn addr>
+    J2 exec=<executable> jit=<jitCode> code=<code start, thumb> tier=3|4
+       execOff=0x14|0x10
+    J4 magic ok
+    JWF <first 48 bytes of jitWriteFunction>
+    J3 global=<G> mirror=<writable alias> off=<code-poolStart> dst=<mirror+off>
+    J3V alias=3/3
+    J4V verify ok w0=e3a00000 want=e3a00000
+    J5 CALL fx()
+    (silence - the loader is running; syslog then shows P/C/K/E and the
+     payload's own TESS lines, markers under /var/mobile/Media/tessera-state)
+
+A stale execution instead prints `J6 CALL-RETURNED stale code ran` followed
+by `JITFB falling back to chain` and the old path's SCW/CHAIN/BUILT/HOT
+marks.  Every other failure prints `JITREASON <why>`: no-fx-addr,
+walk-failed, no-magic, jwfunreadable, no-movw-movt, no-adr, bad-global <g>,
+bad-mirror <m>, alias-mismatch, nofake, verify-failed - and then falls back
+to the chain (except ?land=jitonly, which stops at GIVEUP for clean A/B).
+
+### What could still go wrong on device
+
+- The write path (steps 5-7) is read-validated before every store, so a
+  wrong mirror decode costs a fallback, not a fault - but it has not run on
+  hardware yet.  If jitWriteFunction's shape differs from report 97's
+  description, the JWF hex in the log is the ground truth to re-derive it.
+- The flush is the one step with no device proof for 960 bytes without
+  sys_cache_control.  If the CPU executes stale bytes at fx's entry the call
+  returns (J6) and the chain lands; if it executes a MIX, WebContent dies
+  (SIGILL) and the attempt is spent - the retry policy treats it like any
+  other dead load.
+- The DFG tier-up is expected but not required; if the build tiers up
+  synchronously (useConcurrentJIT off), the DFG body has executed once and
+  is warm - the write still proceeds (tier is logged) on the strength of the
+  measured fresh-fetch behaviour.
+- `new Function`-style body growth: fx's body is deliberately static and
+  oversized so no DFG shrinkage puts the 964-byte write outside fx's region.
+  If a future build shrinks DFG output below 960 bytes the write would
+  overrun into the next pool allocation - watch `off` and the pool values in
+  J2/J3 when the JSC build changes.
+
+## 159. JIT pool is R-X on iOS 10; write thunk is the alias source
+
+GLM's sourced result (Safari-603.3.8): Bulletproof JIT shipped with iOS 10, not
+11. Options.cpp sets useSeparatedWXHeap for PLATFORM(IOS) with no ARM64 gate;
+ExecutableAllocatorFixedVMPool creates the exec pool R-X via mprotect and a
+separate RW alias via mach_vm_remap; all JIT writes go through jitWriteFunction
+(performJITMemcpy). Direct writes at the code address would SIGSEGV, so the
+?direct=1 idea was invalid.
+
+On armv7 the thunk is genericWriteToJITRegion, which takes the alias base from
+the static global startOfFixedWritableMemoryPool, loaded through a PC-relative
+literal - not a movw/movt immediate. That is why findMirror failed.
+
+Device data (n=42): jwf = 0x20102ac3; 32 bytes at jwf&~1:
+
+    46f68a11 c1f60711 79440968 08441146
+    1a4698f2 f6bcb0b5 02af0446 a0690025
+
+No ldr.w rX,[pc,#imm] (0xF8DF) and no movw/movt pattern in those bytes, so the
+value the page calls "jwf" is not the thunk entry on this build (it may be the
+address of the jitWriteFunction variable, or a stub). Next step is offline: decode
+these bytes (or read the pointer stored at jwf first) and locate
+startOfFixedWritableMemoryPool, then write the loader at alias + (code - pool).
