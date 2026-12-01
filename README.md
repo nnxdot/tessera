@@ -1,149 +1,200 @@
 # Tessera
 
-Full exploitation chain for **iPhone 5,1 (A6, armv7) on iOS 10.3.3 (14G60)**, from a Safari web page to **kernel read/write**.
+Tessera is a web page that jailbreaks an iPhone 5 (`iPhone5,1`, A6, armv7s) on
+iOS 10.3.3 (14G60). You open it in Safari on a stock phone, hold one button,
+and the phone comes back up jailbroken, with a package manager and a boot
+untether that survive reboots.
 
-This repository is the working record and the code for a device-verified chain:
+It installs no Cydia and no SSH.
 
-| # | stage | result |
-|---|-------|--------|
-| 1 | JavaScriptCore type confusion (CVE-2017-7117) | addrof / fakeobj / arbitrary R/W inside WebContent |
-| 2 | fake JSCell / fake MethodTable + `__longjmp` pivot | controlled ROP in WebContent |
-| 3 | JIT alias write + `sys_cache_control` | native code execution in WebContent |
-| 4 | v0rtex IOSurfaceRoot UAF (CVE-2017-13861) via `dlopen` | sandbox escape, `tfp0` |
-| 5 | `mach_vm_*` on `tfp0` | kernel read + kernel write, device-verified |
+The target is exact: `iPhone5,1` on iOS 10.3.3 build 14G60, kernel
+`xnu-3789.70.16~4`. The payload reads `hw.machine` before its first write and
+refuses anything else.
 
-## Evidence (device syslog)
+## What you get
 
-WebContent code execution:
+- A persistent untethered jailbreak, using procyon's racoon-based boot chain.
+- A stage0 bootstrap: dpkg 1.18.10, bash, coreutils, tar.
+- APT 0.7.25.3 with gnupg and Berkeley DB, plus uikittools.
+- Breakfast 1.1.0, our package manager app, installed through dpkg and APT
+  instead of Cydia.
+- A root filesystem that is writable while the untether is running, with
+  writes committed through the normal HFS journal.
+- Unsigned third-party binaries run once the untether has patched the kernel.
 
-```
-com.apple.WebKit.WebContent(libsystem_trace.dylib)[2515] <Notice>: PWNED-EXEC
-com.apple.WebKit.WebContent(libsystem_trace.dylib)[2517] <Notice>: PWNED-EXEC
-com.apple.WebKit.WebContent(libsystem_trace.dylib)[2518] <Notice>: PWNED-EXEC
-```
+## Status
 
-IOSurfaceRoot reachable from the WebContent sandbox:
+Private and experimental. It was developed and tested on one phone, and it is
+not a jailbreak distribution. The Safari landing is nondeterministic: a run
+can fail and need a reload. iOS 10.3.3 is end of life, so treat this as a
+research tool for hardware you own.
 
-```
-com.apple.WebKit.WebContent(...)[2523] <Notice>: IOSVC=0
-```
+## How it works
 
-v0rtex inside WebContent (sandbox escape + kernel R/W):
+1. **WebContent entry.** A JavaScriptCore type confusion, CVE-2017-7117, gives
+   `addrof` and `fakeobj` inside Safari's WebContent process. The page builds
+   the objects needed to control execution and pivots `sp`/`lr` through
+   `__longjmp` into a small ROP chain.
+2. **Native code.** A write through the writable alias of JavaScriptCore's JIT
+   memory, followed by `sys_cache_control`, starts native code in WebContent
+   without a signature.
+3. **Kernel access.** That code loads a small dylib, which runs sock_port to
+   get a kernel task port (`tfp0`) and kernel read and write. The dylib then
+   takes root credentials.
+4. **Writable root filesystem.** Four pieces of in-memory state are changed
+   for the current boot: the Lightweight Volume Manager write-protect byte for
+   the System partition, the kernel configuration permission bit checked by
+   the storage path, the HFS read-only flag, and the mount read-only flag.
+   `mount(2)` is deliberately not called afterwards, because it did not return
+   inside the exploit's teardown window on this phone. Normal writes still
+   commit through the HFS journal.
+5. **Bootstrap and untether.** The page supplies a stage0 tar, seven debs and
+   the procyon untether tar. The dylib verifies every SHA-256, extracts
+   stage0, installs the debs with dpkg, refreshes the application database
+   with `uicache`, installs the untether layout, syncs and reboots.
+6. **Boot.** launchd starts `/usr/libexec/wifiFirmwareLoaderLegacy`, which is
+   a symlink to the stock `racoon` binary. racoon reads a crafted
+   configuration, which starts a ROP stage, loads a second stage, and opens
+   JavaScriptCore. A JavaScript payload then runs its own kernel exploit,
+   patches the sandbox and code-signing checks, restores the stock loader and
+   the stock launchd disabled list, runs the original firmware loader, and
+   lets SpringBoard start.
 
-```
-V0RTEX-CB tfp0=0x304007 kbase=0xa0601000 kr=0 magic=0xfeedface out=4
-V0RTEX-KALLOC addr=0x80004000 kr=0
-V0RTEX-KWRITE addr=0x80004000 w=0x50574e44 wr=0 rr=0 r=0x50574e44 ro=4
-V0RTEX-DONE kr=0
-```
+## The two bugs that cost the most time
 
-`0xfeedface` is `MH_MAGIC`, read from the kernel base through `tfp0`. The write
-test allocates a page in the kernel map, writes `DNWP`, and reads it back.
+**A correct exploit failed on one missing file.** The procyon archive placed
+its second-stage blob at `/var/root/procyon/stage2`, but the first-stage chain
+opened `/etc/racoon/stage2`. The open failed, JavaScriptCore never loaded, and
+launchd restarted the loader about every ten seconds. The phone sat at the
+Apple logo while everything before that step was already correct. Copying the
+verified blob to the path the first stage expects fixed the boot.
+
+**The installer assumed tools that stock iOS does not have.** procyon's
+installer replaces launchd's disabled list with one that disables SpringBoard,
+backboardd, assertiond and others, then re-enables them at boot with
+`launchctl` and `killall`. A clean 10.3.3 image has neither binary, so a
+successful exploit could still leave a headless phone. Tessera keeps the stock
+disabled list instead, and lets launchd start the interface as usual.
+
+## Using it
+
+1. Serve the page and its files. `bootstrap/worker/` is a Cloudflare Worker
+   with KV storage that does this, including the small status endpoints the
+   console uses. Any host that serves the files from the same origin works.
+2. On the phone, open the console in Safari and hold the button. The console
+   first checks the device: it refuses to run on anything but an iPhone on
+   exactly iOS 10.3.3, and the payload refuses anything but `iPhone5,1`.
+3. The page downloads stage0, the debs and the untether archive, verifies
+   them, and hands them to the dylib. The screen can look frozen while the
+   exploit runs.
+4. The phone reboots on success. After it comes back, the console can verify
+   the result (dpkg present, stage2 in place, kernel patches applied) and
+   reports `Jailbroken`. Breakfast appears on the home screen.
+
+If the page reports that the landing failed, reload it. That is the
+nondeterministic part, not a device problem.
+
+## What runs at boot
+
+The untether patches the kernel on every boot, so the jailbreak does not
+depend on the web page after installation. The stage files live on `/var` and
+survive reboots. The stock loader is restored and run, and SpringBoard starts
+normally.
+
+`/bin/launchctl` is a 17-byte stub. dpkg's iOS build checks for it on `PATH`,
+so the stub satisfies that check, but `launchctl enable` and `launchctl load`
+do nothing. As a result, daemons installed into `/Library/LaunchDaemons` are
+not started by procyon's boot payload. Keep that in mind before installing a
+package that expects a daemon.
+
+Two rules keep the boot reliable:
+
+- keep the stock launchd disabled list, and do not install procyon's
+  replacement;
+- do not install procyon's deb, because its post-install script re-runs the
+  installer and rewrites the layout that works.
 
 ## Repository layout
 
 ```
-docs/report.md                 Tessera engineering log (§56–§182)
-docs/ios-8.4.1-notes.md         earlier iOS 8.4.1 notes (not Tessera)
-exploit/cve7117.js             JSC primitives (addrof/fakeobj/arb R/W)
-exploit/cve7117.html           primitive demo page
-exploit/exec22.html            WebContent native code-exec chain
-exploit/alw1.html              JIT alias write + sys_cache_control chain
-exploit/dyl3.html              dlopen/dlsym test (unsigned dylib in WebContent)
-exploit/tmp2.html              TMPDIR probe (writable container path)
-exploit/iosvc1.html            IOSurfaceRoot sandbox feasibility probe
-exploit/v0run.html             dlopen("v0rtex.dylib") -> run_v0rtex()
-exploit/leakserv.py            threadserv.py  lab HTTP/beacon servers
-tools/devjs3.c                 device JSC runner with lab addrOf()
-tools/devbatch.c               device JSC batch runner (resume on crash)
-tools/devbatch2.c              batch runner that reports JS exceptions
-tools/hidswipe.c               HID event injector (lock-screen experiments)
-tools/dsc.py                   iOS 10 armv7s dyld shared cache reader
-v0rtex/v0_entry.m              dylib entry: callback + kernel read/write proof
-v0rtex/patches/                v0rtex changes for WebContent (GC non-fatal)
-v0rtex/LICENSE                 v0rtex is MIT (Siguza)
-artifacts/v0rtex.dylib         built armv7 iOS 10.3.3 dylib (this device)
+bootstrap/v0_payload.m        the installer and verifier that runs in WebContent
+bootstrap/untar.c             in-process ustar extractor
+bootstrap/mapper/             builds the page, the loader and the dylib
+bootstrap/sockport/           sock_port kernel exploit (Jake James)
+bootstrap/procyon/            the untether file set and its install notes
+bootstrap/stage0/             stage0 bootstrap build notes
+bootstrap/worker/             Cloudflare Worker that serves the page and files
+bootstrap/run/                generated pages and the current dylib
+bootstrap/debs/               debs installed on the device (not tracked)
+exploit/                      the individual WebKit primitives and pages
+site/                         the console and landing page
+v0rtex/                       v0rtex sources and the WebContent patch
+artifacts/                    built dylibs for this device
+docs/report.md                Tessera engineering log, sections 56 to 182
+docs/ios-8.4.1-notes.md       earlier iOS 8.4.1 notes, not part of Tessera
 ```
 
+## Building
 
-## Console
-
-The private front-end lives in `site/` and is served from
-`https://tessera.nnx.fyi/` (access-key gate) and
-`https://tessera.nnx.fyi/b/<token>/` (console). It is a single-screen field
-console built for 320x568: terminal, hold-to-confirm jailbreak key, options,
-install plan and recovery. The Worker routes and KV keys are documented in
-`site/README.md`; `bootstrap/worker/deploy-worker.sh` deploys it.
-
-## Bootstrap and Cydia-free install
-
-`bootstrap/` contains the post-exploit installer. After v0rtex, the
-WebContent process has the kernel's credentials (`uid 0`, unsandboxed), so the
-callback can install packages directly with `dpkg`:
-
-- `bootstrap/run_payload.html` fetches the debs from the private host and
-  hands the buffer to the loader; `bootstrap/v0_payload.m` writes, verifies and
-  installs them.
-- `bootstrap/worker/` is the Cloudflare Worker at `tessera.nnx.fyi`.
-- `bootstrap/retry.sh` retries across v0rtex failures.
-- `bootstrap/README.md` records the verified syslog and the iOS 10 `dlopen`
-  size limit (do not embed the debs in the dylib).
-
-On the test device Cydia was purged and Breakfast became the only package
-manager; a later run with apt7/Breakfast removed reinstalled them from the
-exploit (`TESSERA-DPKG status=0`).
-
-## Chain notes
-
-1. **CVE-2017-7117.** The `for-in` index variable mutated inside a nested
-   `for-of` leaves `get_direct_pname` assuming a string. Passing a typed array
-   makes its `m_vector` (offset 16 on armv7) the fake `StringImpl`, giving a
-   free of the backing store and then addrof/fakeobj/arbitrary R/W.
-2. **Code execution.** The construct bug (`new x(x = ...)`) calls an
-   attacker-chosen MethodTable entry. `__longjmp` pivots `sp`/`lr` from the
-   fake object; a trampoline chain calls
-   `jitWriteFunction`/`memmove` and `sys_cache_control`, then jumps into the
-   JIT page. Payloads < 0x30 bytes work through memmove's small-copy path;
-   larger payloads need the alias write + `sys_cache_control(2, code, size)`.
-3. **Sandbox escape.** The WebContent sandbox permits `IOSurfaceRoot` and
-   `dlopen` of an unsigned dylib in Safari's container `tmp/`. A patched
-   v0rtex (MIT) runs in-process and tolerates the sandbox's denial of
-   `mach_zone_force_gc`. The original 64 MB `FILL_MEMSIZE` works in WebContent;
-   the successful runs used it unchanged.
-4. **Kernel R/W.** The v0rtex callback receives `tfp0` and `kbase`; the dylib
-   proves a read (`MH_MAGIC`) and a write/read round-trip via `mach_vm_*`.
-
-## Build / run
-
-Compile the dylib (upstream v0rtex checkout + patch):
+The page and dylib build with `bootstrap/mapper/build.sh`. It needs an
+iPhoneOS 10.3 SDK, the armv7s dyld shared cache, and the payload sources. The
+main inputs are environment variables:
 
 ```sh
-clang -target armv7-apple-ios10.3 -isysroot <iPhoneOS10.3.sdk> -marm -O2 \
-  -fno-objc-arc -dynamiclib -I<v0rtex>/src -o v0rtex.dylib \
-  <v0rtex>/src/v0rtex.m <v0rtex>/src/offsets.m v0_entry.m \
-  -Wl,-undefined,dynamic_lookup
+SDK=/path/to/iPhoneOS10.3.sdk
+DSC=/path/to/dyld_shared_cache_armv7s
+PAYLOAD=../v0_payload.m
+ENTRY=V0MAP.run
+OUT=/tmp/out
+./bootstrap/mapper/build.sh
 ```
 
-Deploy `v0rtex.dylib` into Safari's container tmp (the path is printed by
-`exploit/tmp2.html`), chmod 755, then open `exploit/v0run.html` from the
-served repo. The page runs the JSC chain, writes the loader shellcode into the
-JIT pool, `dlopen`s the dylib, and calls `run_v0rtex()`.
+`mkpage.py` turns the template into the page, and it accepts `TESSERA_NAMES`
+to set the list of files the page fetches. The payload has compile-time modes
+(`TESSERA_SITE` installs everything in one run, `TESSERA_PROBE` only checks
+state); only one should be enabled at a time.
 
-The exploit is nondeterministic, like the original v0rtex: a run may return
-`KERN_FAILURE` early; retrying with a fresh WebContent process succeeds.
+## Verifying a boot
+
+With the page running after a reboot, the probe reports the state it can
+check, for example:
+
+```
+probe: dpkg=1 launchctl=1 stage2=1 breakfast=1 pe=0
+```
+
+`pe=0` is `proc_enforce`, and the same probe reads the mapForIO and AMFI patch
+sites. A device that reports `dpkg=0` or `stage2=0` was not installed.
+
+## Recovery
+
+The recovery path used during development was an erase restore with
+`idevicerestore -e -y` and the matching 10.3.3 IPSW, followed by one more run
+of the web installer. An update restore (no `-e`) keeps `/var`, but it also
+kept the old untether files and did not boot. After any restore the system
+volume is stock again, so the web installer has to be run once more.
 
 ## Caveats
 
-- This is a **private research record**. It targets an obsolete iOS version
-  and is not a maintained jailbreak distribution.
-- It does **not** package persistence, a bootstrap, rootfs remount, or
-  AMFI/sandbox disarm. On this device those already exist via h3lix/procyon.
-- The kernel bug (CVE-2017-13861) and the WebKit bug (CVE-2017-7117) are
-  public. Credits: lokihardt (WebKit), Ian Beer (IOSurface), Siguza (v0rtex).
-- v0rtex is MIT licensed; see `v0rtex/LICENSE`. The v0rtex source is not
-  vendored here, only the patch and the entry point.
+- One phone, one build. Do not expect it to work elsewhere.
+- The exploit path is old and depends on public bugs that Apple fixed years
+  ago.
+- The kernel patches last for the current boot only; the untether reapplies
+  them each time.
+- No working exploit code is published in the Labs write-up; this repository
+  is the implementation.
+
+## Credits
+
+- CVE-2017-7117, the WebKit bug used for the entry: lokihardt.
+- v0rtex: Siguza, MIT licensed. The source is in `v0rtex/`.
+- sock_port: Jake James. The source is in `bootstrap/sockport/`.
+- procyon, the boot untether: staturnzz.
+- idevicerestore: the libimobiledevice project.
+- dpkg and APT packages: saurik and the Debian project.
 
 ## License
 
-The original code in this repository is provided for private security
-research. v0rtex-derived material retains its MIT license.
+Original code in this repository is provided for security research on hardware
+you own. Third-party components keep their own licenses; v0rtex is MIT, see
+`v0rtex/LICENSE`.
