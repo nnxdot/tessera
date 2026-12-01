@@ -24,10 +24,11 @@ refuses anything else.
 
 ## Status
 
-Private and experimental. It was developed and tested on one phone, and it is
-not a jailbreak distribution. The Safari landing is nondeterministic: a run
-can fail and need a reload. iOS 10.3.3 is end of life, so treat this as a
-research tool for hardware you own.
+Experimental, on one device. It was developed and tested on one phone and is
+not a jailbreak distribution or a public service: the installer runs from a
+private host against hardware we own. The Safari landing is nondeterministic,
+so a run can fail and need a reload. iOS 10.3.3 is end of life, so treat this
+as a research tool for hardware you own.
 
 ## How it works
 
