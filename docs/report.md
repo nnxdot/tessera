@@ -4522,8 +4522,8 @@ Before publishing the repository:
 - procyon is MIT licensed, so its license text now sits in
   `bootstrap/procyon/LICENSE`, and a `NOTICE.md` credits v0rtex, sock_port,
   procyon and the package sources.
-- The LAN address, the `the local*` package labels and the local build paths
-  were replaced with placeholders or environment variables. `mapgen.py` now
+- The LAN address, the local package labels and the local build paths were
+  replaced with placeholders or environment variables. `mapgen.py` now
   reads `TESSERA_DSC` and uses the repository's own `tools/dsc.py`.
 - The git history was rewritten to drop the same paths and the committed
   wrangler account cache, which contained a local account name.
