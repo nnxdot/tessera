@@ -1,17 +1,21 @@
 #!/bin/bash
 # Capture procyon's installed file-set from a device that already runs it.
+#
+# The tar intentionally leaves out procyon's backup/ directory: it holds copies
+# of Apple binaries (backboardd, wifiFirmwareLoaderLegacy) and Apple plists that
+# we do not redistribute. The installer makes its own _orig files from the
+# device's stock files before it extracts this tar.
 set -e
 PORT=${1:-2237}
-KEY=${KEY:-$HOME/.t3/scratch/lab/lab/keys/labkey}
+KEY=${KEY:-$HOME/.ssh/iphone_lab_key}
 T=$(mktemp -d)
 SSH="ssh -i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p $PORT root@127.0.0.1"
 SCP="scp -q -i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -P $PORT"
-mkdir -p "$T"/{usr/libexec,etc/racoon,var/root/procyon/stage1,var/root/procyon/backup,var/root/procyon/logs,var/db/com.apple.xpc.launchd}
+mkdir -p "$T"/{usr/libexec,etc/racoon,var/root/procyon/stage1,var/root/procyon/logs,var/db/com.apple.xpc.launchd}
 $SCP root@127.0.0.1:/var/root/procyon/stage1/part1.conf "$T/var/root/procyon/stage1/part1.conf"
 $SCP root@127.0.0.1:/var/root/procyon/stage3.bin "$T/var/root/procyon/stage3.bin"
 $SCP root@127.0.0.1:/etc/racoon/stage2 "$T/var/root/procyon/stage2"
 $SCP root@127.0.0.1:/var/db/com.apple.xpc.launchd/disabled.plist "$T/var/db/com.apple.xpc.launchd/disabled.plist"
-$SCP root@127.0.0.1:/var/root/procyon/backup/. "$T/var/root/procyon/backup/"
 ln -sfn /var/root/procyon/stage1/part1.conf "$T/etc/racoon/racoon.conf"
 ln -sfn /usr/sbin/racoon "$T/usr/libexec/wifiFirmwareLoaderLegacy"
 chmod 755 "$T/var/root/procyon/stage2" "$T/var/root/procyon/stage3.bin" 2>/dev/null

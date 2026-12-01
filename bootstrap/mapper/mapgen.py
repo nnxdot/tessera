@@ -12,11 +12,14 @@ import struct
 import subprocess
 import sys
 
-sys.path.insert(0, os.environ.get("TESSERA_TOOLS", os.path.expanduser("~/tessera/lab/tools")))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.environ.get("TESSERA_TOOLS", os.path.join(HERE, "..", "..", "tools")))
 from dsc import Cache
 
 DYL = sys.argv[1] if len(sys.argv) > 1 else "/tmp/v0rtex_map.dylib"
-CACHE = os.environ.get("TESSERA_DSC", os.path.expanduser("~/tessera/lab/dsc/dyld_shared_cache_armv7s"))
+CACHE = os.environ.get("TESSERA_DSC", "")
+if not CACHE or not os.path.exists(CACHE):
+    raise SystemExit("set TESSERA_DSC to the armv7s dyld_shared_cache")
 TC = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"
 
 data = open(DYL, "rb").read()

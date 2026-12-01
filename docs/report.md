@@ -4507,3 +4507,23 @@ After the reboot SpringBoard came up. Two problems surfaced:
 
 Redeployed with the disabled-copy fix: v0rtex.dylib 113,448 B, sha256
 af89825d..., run.html and v0map.js matching.
+
+## 183. Public-release cleanup
+
+Before publishing the repository:
+
+- The untether archive no longer ships procyon's `backup/` directory. Those
+  files are Apple binaries (`backboardd`, `wifiFirmwareLoaderLegacy`) and Apple
+  plists, which have no place in a public repository. The archive went from 22
+  entries to 17 and from 6,267,392 to 5,611,520 bytes; the new SHA-256 is
+  88e9e555c356c1e0e6d8ba275adfc23c3ca76203db4b8fb708099a4f0fb8fa62. The
+  installer does not need them: it copies the device's own stock loader and
+  disabled list to `_orig` before extraction.
+- procyon is MIT licensed, so its license text now sits in
+  `bootstrap/procyon/LICENSE`, and a `NOTICE.md` credits v0rtex, sock_port,
+  procyon and the package sources.
+- The LAN address, the `the local*` package labels and the local build paths
+  were replaced with placeholders or environment variables. `mapgen.py` now
+  reads `TESSERA_DSC` and uses the repository's own `tools/dsc.py`.
+- The git history was rewritten to drop the same paths and the committed
+  wrangler account cache, which contained a local account name.

@@ -65,10 +65,10 @@ extern char **environ;
 #define TESSERA_UNTETHER 0
 #endif
 #ifndef TESSERA_SITE
-#define TESSERA_SITE 0
+#define TESSERA_SITE 1
 #endif
 #ifndef TESSERA_PROBE
-#define TESSERA_PROBE 1
+#define TESSERA_PROBE 0
 #endif
 #ifndef TESSERA_PATCHCHECK
 #define TESSERA_PATCHCHECK 0
@@ -183,7 +183,7 @@ static struct item items[] = {
     { "gnupg_1.4.8-4_iphoneos-arm.deb", "9ead71f65ad62e95b31cc821dd6e7b6a3dbd930a7a49e96f280a2988288f5187" },
     { "uikittools_1.1.12_iphoneos-arm.deb", "6c8d484763f0fd83c70d9bd660d2a0daca6175b6898a624a3ca256f08d9399e0" },
     { "com.staturnz.procyon_1.0_iphoneos-arm.deb", "a186d1499a1ef1d04503795922a2e041ab35f67b51f625c9bd47c93d8bcd2614" },
-    { "__procyon.tar", "ba35eafc2b3c1dc128b92362f58e4e2d82402f640add880efcc98027948312f4" },
+    { "__procyon.tar", "88e9e555c356c1e0e6d8ba275adfc23c3ca76203db4b8fb708099a4f0fb8fa62" },
 };
 #define NITEMS (sizeof(items)/sizeof(items[0]))
 
@@ -192,7 +192,7 @@ static unsigned g_len;
 
 static const char *STAGE0_NAME = "__stage0.tar";
 static const char *PROCYON_NAME = "__procyon.tar";
-static const char *PROCYON_SHA = "ba35eafc2b3c1dc128b92362f58e4e2d82402f640add880efcc98027948312f4";
+static const char *PROCYON_SHA = "88e9e555c356c1e0e6d8ba275adfc23c3ca76203db4b8fb708099a4f0fb8fa62";
 static const char *STAGE0_SHA = "77c94f1b56ddfa19b5f575dce196e2b83fc3aff10e9f697b8ffd3740c02f46ca";
 static const char *sha_for(const char *name, size_t n)
 {
@@ -499,7 +499,7 @@ static void tf_write(char *path, const char *body, int len, int mode)
 
 extern void syslog(int pri, const char *fmt, ...);
 
-/* Reliable diagnostic channel: the page itself talks to <LAN-IP>:8000
+/* Reliable diagnostic channel: the page itself talks to a Mac on the LAN
    (same origin, so the WebContent sandbox allows it).  Sending each TESS
    line as a GET lands it in the Mac's httpd log immediately, independent of
    the USB syslog stream, and survives a panic/reboot. */
@@ -517,7 +517,7 @@ static void tf_netlog_raw(const char *line)
     sa.sin_len = sizeof sa;
     sa.sin_family = AF_INET;
     sa.sin_port = htons(9999);
-    sa.sin_addr.s_addr = htonl(0xC0A808F9u);   /* <LAN-IP> */
+    sa.sin_addr.s_addr = htonl(0xC0A80801u);   /* 192.168.8.1, override for your lab */
     (void)sendto(fd, line, strlen(line), 0, (struct sockaddr *)&sa, sizeof sa);
     close(fd);
 }

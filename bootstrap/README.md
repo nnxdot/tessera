@@ -1,70 +1,70 @@
-# Private bootstrap host + payload (no Cydia)
+# bootstrap
 
-Host: `https://tessera.nnx.fyi/b/<token>/...` (Cloudflare Worker + KV; plain
-HTTP also works). The token path is a secret; everything else 404s.
+The post-exploitation side of Tessera: the payload that runs inside Safari's
+WebContent process, the build tooling for the page and dylib, and the Worker
+that serves them.
 
-## Flow (self-contained)
+## How a run works
 
-1. `run_payload.html` fetches the installer dylib **and** the debs with
-   synchronous XHR (`charset=x-user-defined`; iOS 10 cannot use
-   `responseType=arraybuffer` on sync XHR).
-2. It packs the debs as `u32 nameLen, name, u32 dataLen, data`.
-3. `G.addrofSetup([payload, dylibBuf], ...)` captures both object addresses;
-   their `m_vector` (offset 16) values are the data pointers.
-4. The loader shellcode (`loader_self.s`, 268 bytes) calls
-   `getenv("TMPDIR")`, appends `v0rtex.dylib`, writes the dylib from the JS
-   buffer with `open/write/close` syscalls, then `dlopen`s it and calls
-   `run_v0rtex_payload(data, len)`.
-5. After v0rtex (`uid 0`, unsandboxed) the payload writes the debs, checks
-   pinned SHA-256, and runs `dpkg -i` (3 attempts).
+1. The page fetches `__stage0.tar`, the seven debs and `__procyon.tar` from the
+   same origin, then packs them into one buffer:
+   `u32 nameLen, name, u32 dataLen, data` for each file.
+2. It lands the WebKit chain and hands that buffer to the dylib.
+3. `v0_payload.m` verifies each file's SHA-256, writes it to `TMPDIR/tessera`,
+   extracts stage0, installs the debs with `dpkg`, refreshes the application
+   database with `uicache`, installs the untether layout, syncs and reboots.
 
-No hardcoded Safari container UUID and no SSH staging of the dylib.
+Files already present in `/var/mobile/Media` win over the buffer, which is
+handy when testing over USB.
 
-Device-verified (last successful run):
+## Payload modes
 
-    V0RTEX-START ... payload=1866169
-    TESSERA-CB tfp0=0x304207 ... uid=0 euid=0
-    TESSERA-PAYLOAD write 1866169 r=0
-    TESSERA-DEB apt7-lib... r=0
-    TESSERA-DEB apt7-key... r=0
-    TESSERA-DEB berkeleydb... r=0
-    TESSERA-DEB apt7... r=0
-    TESSERA-DEB com.breakfast.app... r=0
-    TESSERA-DPKG status=0
-    TESSERA-DONE dpkg=0 apt=0 breakfast=0
+`v0_payload.m` is compiled with one mode at a time. Each mode ends in a
+`while (1) sleep(1)`, so the compiler drops everything after it; enabling two
+modes silently removes code.
 
-The dylib is also written to `$TMPDIR/v0rtex.dylib` by the loader; the
-pre-staged file is no longer needed.
+| define | what it does |
+|---|---|
+| `TESSERA_SITE` | one-run install: stage0, debs, uicache, untether, reboot |
+| `TESSERA_UNTETHER` | only re-install and verify the untether layout |
+| `TESSERA_PROBE` | read-only state check (`dpkg`, `launchctl`, stage2, patches) |
+| `TESSERA_BOOTSTRAP*` | development variants of the deb install |
+| `TESSERA_STATECHECK`, `TESSERA_PREFLIGHT`, `TESSERA_POSTCHECK` | development checks |
 
-## Untether
+Every payload refuses to run unless `hw.machine` is `iPhone5,1`.
 
-The payload now includes the **original** `com.staturnz.procyon_1.0` deb. Its
-`postinst` runs `/usr/bin/procyon install`, which writes the untether stages
-(`/var/root/procyon/{backup,stage1,stage3.bin}`). On a fresh device this is the
-step that makes the reboot persistent. It requires `bash` (the postinst is
-`#!/bin/bash`); procyon's own bootstrap provides it.
+## Build
 
-## Retry
+`mapper/build.sh` builds the loader, the dylib and the page. Inputs are
+environment variables:
 
-`retry.sh` reopens the page until APT + Breakfast exist. It handles the device's
-sshd moving between **2222** and **22** across reboots, waits out panics, and
-refuses to poke a locked phone. The page cannot retry v0rtex itself because the
-native call blocks WebContent; downloads and `dpkg` have their own retries.
+```sh
+SDK=/path/to/iPhoneOS10.3.sdk
+DSC=/path/to/dyld_shared_cache_armv7s
+PAYLOAD=../v0_payload.m
+ENTRY=V0MAP.run
+OUT=/tmp/out
+./mapper/build.sh
+```
 
-## Stage0 (stock device)
+`mapper/mkpage.py` turns the page template into the served page and accepts
+`TESSERA_NAMES` to set the file list the page fetches. The stamps on
+`v0map.js` and `v0rtex.dylib` come from the build output.
 
-`stage0/build-stage0.sh` builds an 11.5 MB ustar image with dpkg, bash and the
-base tools plus a filtered dpkg status DB. After v0rtex the payload extracts it
-to `/` only if `/usr/bin/dpkg` is missing (or a force marker exists), then runs
-`dpkg -i` for APT/Breakfast/procyon. Verified on the device by forcing the
-extraction over identical files: `TESSERA-STAGE0 extract rc=0`,
-`TESSERA-DPKG status=0`, `TESSERA-DONE`.
+## Serving
 
-## What is still outside this
+`worker/` is a Cloudflare Worker over KV. `worker/deploy-kv-api.sh` uploads the
+files with the API (token in `bootstrap/.token` or `CLOUDFLARE_API_TOKEN`). The
+Worker serves root-level files without the access key, so treat the file names,
+not the token, as public; the console at `/b/<token>/` is the gated part.
 
-- The stage0 is included and extraction is verified, but the first boot on a
-  **stock** iPhone 5 has not been tested (no stock unit here). Offsets are
-  iPhone5,1 / 10.3.3.
-- Offsets are iPhone5,1 / 10.3.3. The container path is now dynamic, but other
-  SoCs/iOS builds need their own offset tables.
-- v0rtex is nondeterministic; panics reboot into the existing untether.
+## Untether rules
+
+- Do not install procyon's deb. Its post-install script re-runs the installer
+  and rewrites the layout that works.
+- Keep the stock launchd disabled list. procyon's replacement disables
+  SpringBoard and expects `launchctl` and `killall` to bring it back; stock
+  iOS 10 has neither.
+- `bootstrap/procyon/__procyon.tar` is the installed file set without procyon's
+  `backup/` directory, because those files are Apple binaries. The installer
+  creates its own `_orig` files from the device first.

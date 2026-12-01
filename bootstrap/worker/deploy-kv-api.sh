@@ -13,8 +13,7 @@ TOK=${CLOUDFLARE_API_TOKEN:-}
 NS=${TESSERA_KV_ID:-3dd08a1dff5a4d0685ffefd34e868121}
 ACC=${TESSERA_ACCOUNT_ID:-18e66a7b4c9d97a38b3948d89ab0ab6f}
 OUT=${TESSERA_BUILD:-/tmp/stage0/outsite3}
-STAGE0=${STAGE0:-$ROOT/stage0/stage0.tar}
-[ -f "$STAGE0" ] || STAGE0=/Volumes/Expansion/tessera-work/stage0/stage0.tar
+STAGE0=${STAGE0:?set STAGE0 to the stage0 tar, e.g. /path/to/stage0.tar}
 
 need() { [ -f "$2" ] || { echo "missing $1: $2" >&2; exit 1; }; }
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
@@ -25,7 +24,7 @@ need v0rtex.dylib    "$OUT/v0rtex.dylib"
 need __stage0.tar    "$STAGE0"
 need __procyon.tar   "$ROOT/procyon/__procyon.tar"
 [ "$(sha "$STAGE0")" = 77c94f1b56ddfa19b5f575dce196e2b83fc3aff10e9f697b8ffd3740c02f46ca ] || { echo "stage0 sha mismatch" >&2; exit 1; }
-[ "$(sha "$ROOT/procyon/__procyon.tar")" = ba35eafc2b3c1dc128b92362f58e4e2d82402f640add880efcc98027948312f4 ] || { echo "procyon tar sha mismatch" >&2; exit 1; }
+[ "$(sha "$ROOT/procyon/__procyon.tar")" = 88e9e555c356c1e0e6d8ba275adfc23c3ca76203db4b8fb708099a4f0fb8fa62 ] || { echo "procyon tar sha mismatch" >&2; exit 1; }
 
 put() {
     key="$1"; file="$2"

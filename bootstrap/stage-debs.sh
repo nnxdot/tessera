@@ -12,7 +12,9 @@ for f in \
   apt7-lib_0.7.25.3-14_iphoneos-arm.deb \
   apt7-key_0.7.25.3-3_iphoneos-arm.deb \
   berkeleydb_4.6.21-5_iphoneos-arm.deb \
-  apt7_0.7.25.3-9_iphoneos-arm.deb
+  apt7_0.7.25.3-9_iphoneos-arm.deb \
+  gnupg_1.4.8-4_iphoneos-arm.deb \
+  uikittools_1.1.12_iphoneos-arm.deb
 do
   curl -fsSL -o "$WORK/$f" "$BASE/$f"
 done
