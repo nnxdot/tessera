@@ -654,7 +654,11 @@ in `AppleJPEGDriver::startDecoder`) and the `2vuy`/`yuvs` packed output paths.
 
 ---
 
-# NEW LEAD: app-reachable kernel UAF in IOHIDResourceDeviceUserClient
+# CVE-2015-6974 reproduction: IOHIDResourceDeviceUserClient double release
+
+This is CVE-2015-6974, the IOHIDFamily use-after-free in `IOHIDResource`, which
+Apple fixed in iOS 9.1. The work below is a reproduction on iOS 8.4.1, not a new
+finding.
 
 ## Interface (recovered from IOHIDFamily, 0x806ae000, size 0x26000)
 
