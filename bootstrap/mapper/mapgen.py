@@ -7,15 +7,16 @@ link-time addresses; the page adds the cache slide at runtime.
 """
 import json
 import re
+import os
 import struct
 import subprocess
 import sys
 
-sys.path.insert(0, "<home>/.t3/scratch/lab/lab/tools")
+sys.path.insert(0, os.environ.get("TESSERA_TOOLS", os.path.expanduser("~/tessera/lab/tools")))
 from dsc import Cache
 
 DYL = sys.argv[1] if len(sys.argv) > 1 else "/tmp/v0rtex_map.dylib"
-CACHE = "<home>/.t3/scratch/lab/lab/dsc/dyld_shared_cache_armv7s"
+CACHE = os.environ.get("TESSERA_DSC", os.path.expanduser("~/tessera/lab/dsc/dyld_shared_cache_armv7s"))
 TC = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"
 
 data = open(DYL, "rb").read()

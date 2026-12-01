@@ -43,7 +43,8 @@ test allocates a page in the kernel map, writes `DNWP`, and reads it back.
 ## Repository layout
 
 ```
-docs/report.md                 full engineering log (§1–§105)
+docs/report.md                 Tessera engineering log (§56–§182)
+docs/ios-8.4.1-notes.md         earlier iOS 8.4.1 notes (not Tessera)
 exploit/cve7117.js             JSC primitives (addrof/fakeobj/arb R/W)
 exploit/cve7117.html           primitive demo page
 exploit/exec22.html            WebContent native code-exec chain

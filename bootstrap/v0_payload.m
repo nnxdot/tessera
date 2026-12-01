@@ -65,10 +65,10 @@ extern char **environ;
 #define TESSERA_UNTETHER 0
 #endif
 #ifndef TESSERA_SITE
-#define TESSERA_SITE 1
+#define TESSERA_SITE 0
 #endif
 #ifndef TESSERA_PROBE
-#define TESSERA_PROBE 0
+#define TESSERA_PROBE 1
 #endif
 #ifndef TESSERA_PATCHCHECK
 #define TESSERA_PATCHCHECK 0
@@ -1996,6 +1996,31 @@ static int tf_http_post(const char *host, int port, const char *path, const char
     return (w == (ssize_t)n) ? 0 : -4;
 }
 
+static int tf_http_get(const char *host, int port, const char *path)
+{
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    char ps[8];
+    snprintf(ps, sizeof ps, "%d", port);
+    if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) return -1;
+    int fd = socket(res->ai_family, res->ai_socktype, 0);
+    if (fd < 0) { freeaddrinfo(res); return -2; }
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+    if (rc != 0) { close(fd); return -3; }
+    char req[512];
+    int n = snprintf(req, sizeof req,
+        "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host);
+    ssize_t w = write(fd, req, (size_t)n);
+    char buf[32];
+    ssize_t rd = read(fd, buf, sizeof buf);
+    close(fd);
+    (void)rd;
+    return (w == (ssize_t)n) ? 0 : -4;
+}
+
 static char *tf_beacon_path(void)
 {
     static char bp[240];
@@ -2022,6 +2047,16 @@ static int tf_beacon(const char *body)
 {
     char *bp = tf_beacon_path();
     if (!bp[0]) return -1;
+    /* "get:/log?d=<id>-jb" appends the verdict, so the console can read it
+       from the public /marks channel without a token-gated beacon. */
+    if (strlen(bp) > 4 && memcmp(bp, "get:", 4) == 0) {
+        const char *v = "0";
+        if (strstr(body, "jb=u")) v = "u";
+        else if (strstr(body, "jb=1")) v = "1";
+        char path[260];
+        snprintf(path, sizeof path, "%s%s", bp + 4, v);
+        return tf_http_get("tessera.nnx.fyi", 80, path);
+    }
     return tf_http_post("tessera.nnx.fyi", 80, bp, body);
 }
 

@@ -1151,69 +1151,81 @@
     return;
   }
 
-  /* ---------------- jailbreak state ---------------- */
-  var pm = /^\/b\/([a-f0-9]{32})\/?$/.exec(location.pathname || '');
-  if (pm) (function (token) {
-    var id = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-    var state = 'checking', attempts = 0, frame = null, poll = null, retry = null, deadline = null;
+  /* ---------------- jailbreak state ----------------
+     Safari runs same-origin iframes on the page's own JS thread, so the
+     probe runs in a separate tab and reports through /log -> /marks (or the
+     keyed beacon). The verdict is remembered so this happens once. */
+  var JB_KEY = 'tessera.jb';
+  var jbCached = false;
+  try { jbCached = !!parseInt(localStorage.getItem(JB_KEY) || '0', 10); } catch (e) {}
+  if (jbCached) {
+    lock('Jailbroken', true);
+  } else {
+    var pm = /^\/b\/([a-f0-9]{32})\/?$/.exec(location.pathname || '');
+    var checkTimer = null;
+    var checkDone = false;
 
-    function stop() {
-      if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
-      frame = null;
-      if (poll) { clearInterval(poll); poll = null; }
-      if (retry) { clearInterval(retry); retry = null; }
-      if (deadline) { clearTimeout(deadline); deadline = null; }
-    }
-    function neutral() {
-      if (state !== 'checking') return;
-      state = 'no';
-      stop();
-      setLabel('Hold to run');
-    }
-    function load() {
-      if (!frame) return;
-      attempts++;
-      frame.src = 'probe.html?b=' + encodeURIComponent('/b/' + token + '/beacon/' + id) + '&n=' + attempts;
+    function checkFinish(v) {
+      if (checkDone) return;
+      checkDone = true;
+      if (checkTimer) { clearInterval(checkTimer); checkTimer = null; }
+      if (v === true || v === '1') {
+        try { localStorage.setItem(JB_KEY, String(Date.now())); } catch (e) {}
+        lock('Jailbroken', true);
+      } else if (v === 'u') {
+        lock('Unsupported device');
+        print('unsupported device: this build is iPhone5,1 on iOS 10.3.3 only; nothing was written.', 'err');
+      } else {
+        setLabel('Hold to run');
+      }
     }
 
-    setLabel('Checking\u2026');
-    frame = document.createElement('iframe');
-    frame.setAttribute('aria-hidden', 'true');
-    frame.setAttribute('tabindex', '-1');
-    frame.style.cssText = 'position:absolute;left:-9999px;top:0;width:1px;height:1px;border:0;opacity:0';
-    document.body.appendChild(frame);
-    load();
-
-    poll = setInterval(function () {
-      var x = new XMLHttpRequest();
-      x.open('GET', '/b/' + token + '/status/' + id + '?t=' + Date.now(), true);
-      x.onreadystatechange = function () {
-        if (x.readyState !== 4) return;
-        var t = (x.responseText || '').replace(/^\s+|\s+$/g, '');
-        if (/^jb=1/.test(t)) {
-          state = 'yes';
-          stop();
-          lock('Jailbroken', true);
-        } else if (/^jb=0/.test(t)) {
-          neutral();
-        } else if (/^jb=u/.test(t)) {
-          state = 'unsupported';
-          stop();
-          lock('Unsupported device');
-          print('unsupported device: ' + t.replace(/^jb=u\s*/, '') +
-                '. this build is iPhone5,1 on iOS 10.3.3 only; nothing was written.', 'err');
+    function startCheck() {
+      var id = 'z' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      var path = pm ? '/b/' + pm[1] + '/beacon/' + id : 'get:/log?d=' + id + '-jb';
+      try {
+        window.open('probe.html?b=' + encodeURIComponent(path) + '&n=' + Date.now(), '_blank');
+      } catch (e) {
+        return 'popup blocked';
+      }
+      checkDone = false;
+      setLabel('Checking\u2026');
+      if (checkTimer) clearInterval(checkTimer);
+      var tries = 0;
+      checkTimer = setInterval(function () {
+        var x = new XMLHttpRequest();
+        if (pm) {
+          x.open('GET', '/b/' + pm[1] + '/status/' + id + '?t=' + Date.now(), true);
+          x.onreadystatechange = function () {
+            if (x.readyState !== 4) return;
+            var t = (x.responseText || '').replace(/^\s+|\s+$/g, '');
+            if (/^jb=1/.test(t)) checkFinish('1');
+            else if (/^jb=u/.test(t)) checkFinish('u');
+            else if (/^jb=0/.test(t)) checkFinish('0');
+          };
+        } else {
+          x.open('GET', '/marks?t=' + Date.now(), true);
+          x.onreadystatechange = function () {
+            if (x.readyState !== 4) return;
+            var t = x.responseText || '';
+            var i = t.indexOf(id + '-jb');
+            if (i < 0) return;
+            checkFinish(t.charAt(i + id.length + 4));
+          };
         }
-      };
-      try { x.send(); } catch (e) {}
-    }, 1000);
+        try { x.send(); } catch (e) {}
+        if (++tries > 30 && !checkDone) {
+          clearInterval(checkTimer);
+          checkTimer = null;
+          setLabel('Hold to run');
+        }
+      }, 1000);
+      return 'state check \u2192 new tab (this page stays usable)';
+    }
 
-    retry = setInterval(function () { if (state === 'checking' && attempts < 3) load(); }, 7000);
-    deadline = setTimeout(neutral, 27000);
-
-    btn.addEventListener('pointerdown', function () {
-      if (state === 'checking') { state = 'aborted'; stop(); setLabel('Hold to run'); }
-    }, true);
-  })(pm[1]);
+    COMMANDS.check = function () { return startCheck(); };
+    if (/[?&]check=1/.test(location.search)) startCheck();
+  }
 
 })();
 </script>
