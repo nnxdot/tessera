@@ -181,8 +181,8 @@ volume is stock again, so the web installer has to be run once more.
   ago.
 - The kernel patches last for the current boot only; the untether reapplies
   them each time.
-- No working exploit code is published in the Labs write-up; this repository
-  is the implementation.
+- This repository contains the full implementation. The Labs write-up at
+  labs.nnx.fyi describes how it works without code.
 
 ## Credits
 
