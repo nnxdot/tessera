@@ -196,6 +196,9 @@ volume is stock again, so the web installer has to be run once more.
 
 ## License
 
-Original code in this repository is provided for security research on hardware
-you own. Third-party components keep their own licenses; v0rtex is MIT, see
-`v0rtex/LICENSE`.
+Original code in this repository is MIT licensed, see `LICENSE`.
+
+Third-party components keep their own licenses. v0rtex and procyon are MIT
+(`v0rtex/LICENSE`, `bootstrap/procyon/LICENSE`). sock_port is credited in
+`NOTICE.md` and is not relicensed here. Apple binaries and the package debs are
+not included in this repository.
